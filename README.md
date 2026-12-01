@@ -35,6 +35,20 @@ npm test
 
 4. Open the Worker URL printed by Wrangler. The demo is available at `/` and `/demo/`; `/health` checks that the Worker is running. The health check does **not** check MovieBox availability.
 
+When updating an **existing** Worker whose name differs from `wrangler.toml`, use its exact name, for example `npm run cf:deploy -- --name your-existing-worker --keep-vars`. Otherwise Wrangler deploys to the name in the config, not the hostname you are testing. `--keep-vars` preserves variables managed in the Cloudflare dashboard; review `CORS_ORIGIN` in the config as well. If configuring a secret for that Worker, also use `npx wrangler secret put PROXY_SECRET --name your-existing-worker`. API routes explicitly run the Worker before static assets.
+
+### Verify the deployed Worker
+
+```bash
+BASE="https://your-existing-worker.your-subdomain.workers.dev"
+curl -i "$BASE/health"                 # 200: Worker responds; does not check MovieBox
+curl -i "$BASE/search"                 # 400 JSON: route exists, but no q was supplied
+curl -i "$BASE/search?q=Avatar"        # 200 JSON with results if an upstream works
+npx wrangler tail your-existing-worker # inspect upstream failures, if any
+```
+
+A 400 on the second command checks routing only; it does not prove the new code was deployed or that MovieBox is reachable. Deploy the latest files to the intended Worker, then test the real search from the region where you use it.
+
 For an API consumed by a different website, set `CORS_ORIGIN` in `wrangler.toml` to the frontend's exact origin (for example `https://example.com`) and redeploy. The default `*` allows browser requests from any origin.
 
 ### Run the Worker locally
@@ -70,7 +84,7 @@ Visit `http://localhost:3000`. For Vercel, import the repository and add `PROXY_
 GET /health
 GET /search?q=Avatar&page=1&per_page=20
 GET /search/suggest?q=Avatar
-GET /detail/8906247916759695608
+GET /detail/8906247916759695608?detail_path=avatar-WLDIi21IUBa
 GET /episodes/6207982430134357800
 GET /api/stream/6207982430134357800?se=1&ep=1
 GET /api/stream/6207982430134357800/captions?se=1&ep=1
@@ -79,7 +93,11 @@ GET /tv-series?page=1
 GET /home
 ```
 
-The original JSON fields and route shapes are retained. Each stream/caption also includes a relative `proxy_url`; use this value rather than constructing a proxy URL yourself. When `PROXY_SECRET` is set, that URL contains an HMAC signature and a six-hour expiry. Re-fetch the stream/caption endpoint after it expires. Upstream URLs may expire sooner. Browsers may require an additional DASH/HLS player for non-MP4 formats.
+The original JSON fields and route shapes are retained. Search first tries the mobile service (including alternate mobile hosts); if it cannot be reached, it tries the separate H5 web API. Suggestions, browse, and home also try H5 mirrors. A failed mobile-token bootstrap is briefly backed off per Worker isolate to reduce repeated attempts.
+
+To enable H5 detail fallback and improve playback resolution when the mobile service is unavailable, pass the search result's `detail_path` as the optional `detail_path` query parameter to `/detail/:id` and `/api/stream/:id`. The demo does this automatically. ID-only requests remain valid, but details may be unavailable if the mobile API fails and no slug was supplied. The H5 path uses a separate guest token and does not guarantee that streams exist.
+
+Each stream/caption also includes a relative `proxy_url`; use this value rather than constructing a proxy URL yourself. When `PROXY_SECRET` is set, that URL contains an HMAC signature and a six-hour expiry. Re-fetch the stream/caption endpoint after it expires. Upstream URLs may expire sooner. Browsers may require an additional DASH/HLS player for non-MP4 formats.
 
 ## Proxy and operational security
 
@@ -93,5 +111,6 @@ The original JSON fields and route shapes are retained. Each stream/caption also
 
 - **503 on `/api/proxy/*`:** configure `PROXY_SECRET` or a trusted `ALLOWED_PROXY_HOSTS` and redeploy/restart.
 - **403 on a proxy URL:** refresh `/api/stream/...` or `/captions` for a new signed URL; check the secret and any hostname allowlist, including redirect hosts.
-- **502/504 on search or playback:** the upstream was unreachable, refused the request, or timed out. Check Workers logs and whether the MovieBox service is available from your Cloudflare region.
+- **404 on `/search`:** check the exact request URL and confirm it uses the same Worker hostname you deployed, not a static-only Pages deployment or a different Worker name. Requesting `/search` without a query should return JSON with HTTP 400 (`Missing q parameter`), not 404. This checks routing, not upstream health.
+- **502/504 on search or playback:** the upstream was unreachable, refused the request, rate-limited it, or timed out. MovieBox may block both mobile and H5 fallback hosts from a given Cloudflare region. Check the JSON response and run `npx wrangler tail your-existing-worker` to inspect upstream host/status diagnostics; do not share cookies, bearer tokens, or secrets from logs. If all available hosts remain blocked, fallback code cannot guarantee access: check the upstream's availability and policies or run the Node deployment on an allowed network.
 - **Video does not play:** check available formats and browser codec support; DASH/HLS may need a dedicated player. Upstream links and subtitle availability can change or expire.

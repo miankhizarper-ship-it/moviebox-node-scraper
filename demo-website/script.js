@@ -13,7 +13,12 @@ let selectionSequence = 0;
 
 async function fetchJson(url) {
   const res = await fetch(url);
-  if (!res.ok) throw new Error(`Request failed: ${res.status}`);
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    const error = new Error(body?.error || `Request failed: ${res.status}`);
+    error.status = res.status;
+    throw error;
+  }
   return res.json();
 }
 
@@ -88,7 +93,7 @@ function renderResults(items) {
     meta.append(type, year);
     body.append(heading, meta);
     card.append(image, body);
-    card.addEventListener('click', () => selectMovie(item.subject_id));
+    card.addEventListener('click', () => selectMovie(item));
     resultsGrid.appendChild(card);
   });
 }
@@ -105,12 +110,18 @@ async function loadSearch(query) {
     const data = await fetchJson(`/search?q=${encodeURIComponent(query)}`);
     if (sequence !== searchSequence) return;
     renderResults(data.results || []);
-    if (data.results?.length) await selectMovie(data.results[0].subject_id);
+    if (data.results?.length) await selectMovie(data.results[0]);
   } catch (error) {
     if (sequence !== searchSequence) return;
     console.error(error);
     resultCount.textContent = '0';
-    showGridMessage('Unable to load results. Please try again.');
+    if (error.status === 404) {
+      showGridMessage('Search API not found. Check that the Worker and routes were deployed.');
+    } else if (error.status === 502 || error.status === 504) {
+      showGridMessage('MovieBox search is temporarily unavailable. Please try again later.');
+    } else {
+      showGridMessage('Unable to load results. Please try again.');
+    }
   } finally {
     if (sequence === searchSequence) resultsGrid.removeAttribute('aria-busy');
   }
@@ -177,18 +188,21 @@ function renderStreams(streams) {
   videoPlayer.insertAdjacentElement('afterend', streamList);
 }
 
-async function selectMovie(subjectId) {
+async function selectMovie(item) {
   const sequence = ++selectionSequence;
   clearPlayer();
   movieTitle.textContent = 'Loading title…';
   metaSmall.textContent = 'Finding available streams';
 
-  const id = encodeURIComponent(subjectId);
+  const id = encodeURIComponent(item.subject_id);
+  // H5 can resolve details/playback using the slug returned by search even
+  // when the native MovieBox API is unavailable in the Worker's region.
+  const detailQuery = item.detail_path ? `?detail_path=${encodeURIComponent(item.detail_path)}` : '';
   const captionsPromise = fetchJson(`/api/stream/${id}/captions`).catch(() => ({ captions: [] }));
   try {
     const [detail, streamRes] = await Promise.all([
-      fetchJson(`/detail/${id}`),
-      fetchJson(`/api/stream/${id}`),
+      fetchJson(`/detail/${id}${detailQuery}`),
+      fetchJson(`/api/stream/${id}${detailQuery}`),
     ]);
     if (sequence !== selectionSequence) return;
 

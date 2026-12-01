@@ -71,11 +71,12 @@ async function suggest({ request, url, env, ctx }) {
   });
 }
 
-async function detail({ request, env, ctx, params }) {
+async function detail({ request, url, env, ctx, params }) {
   const subjectId = assertSubjectId(params[0]);
+  const detailPath = assertDetailPath(url.searchParams.get('detail_path'));
 
   return edgeCached(request, env, ctx, CACHE_TTL.detail, async () => {
-    const data = await engine.getDetails(subjectId);
+    const data = await engine.getDetails(subjectId, detailPath);
     return jsonResponse(data, { env });
   });
 }
@@ -194,6 +195,7 @@ const ROUTES = [
   { method: 'GET', pattern: /^\/movies$/, handler: browseHandler(2) },
   { method: 'GET', pattern: /^\/tv-series$/, handler: browseHandler(5) },
   { method: 'GET', pattern: /^\/home$/, handler: home },
+  { method: 'GET', pattern: /^\/favicon\.ico$/, handler: ({ request, env }) => serveAsset({ request, env, path: '/favicon.ico' }) },
   { method: 'GET', pattern: /^\/demo$/, handler: () => redirect('/demo/') },
   { method: 'GET', pattern: /^\/demo\/$/, handler: demoIndex },
   { method: 'GET', pattern: /^\/demo\/(.+)$/, handler: demoAsset },

@@ -22,6 +22,7 @@ test('health, preflight, redirects, invalid requests, and static assets', async 
   assert.equal(response.headers.get('location'), '/demo/');
   assert.equal((await handleRequest(req('/search'), env)).status, 400);
   assert.equal((await handleRequest(req('/detail/%3Cscript%3E'), env)).status, 400);
+  assert.equal((await handleRequest(req('/detail/123?detail_path=bad%20path'), env)).status, 400);
   assert.equal((await handleRequest(req('/unknown'), env)).status, 404);
   assert.equal((await handleRequest(req('/search', { method: 'POST' }), env)).status, 405);
 
@@ -33,15 +34,19 @@ test('health, preflight, redirects, invalid requests, and static assets', async 
   assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
   await handleRequest(req('/demo/script.js'), { ASSETS: assets });
   assert.equal(assetPath, '/script.js');
+  await handleRequest(req('/favicon.ico'), { ASSETS: assets });
+  assert.equal(assetPath, '/favicon.ico');
 });
 
 test('preserves existing API routes and response fields', async (t) => {
   let searchArgs;
   t.mock.method(engine, 'search', async (...args) => { searchArgs = args; return [{ subject_id: '123', title: 'Title' }]; });
   t.mock.method(engine, 'searchSuggest', async () => [{ title: 'Title', subject_id: '123', slug: 'title' }]);
-  t.mock.method(engine, 'getDetails', async (id) => ({ subject_id: id, title: 'Title', type: 'Movie' }));
+  let detailArgs;
+  t.mock.method(engine, 'getDetails', async (...args) => { detailArgs = args; return { subject_id: args[0], title: 'Title', type: 'Movie' }; });
   t.mock.method(engine, 'getEpisodes', async () => [{ season: 1, episode_count: 3, resolutions: [] }]);
-  t.mock.method(engine, 'getStreams', async () => [{ url: 'https://cdn.example/movie.mp4', format: 'MP4', quality: '720p', source: 'web' }]);
+  let streamArgs;
+  t.mock.method(engine, 'getStreams', async (...args) => { streamArgs = args; return [{ url: 'https://cdn.example/movie.mp4', format: 'MP4', quality: '720p', source: 'web' }]; });
   t.mock.method(engine, 'getSubtitles', async () => [{ url: 'https://cdn.example/subtitle.srt', language: 'English', code: 'en' }]);
   t.mock.method(engine, 'browse', async (tabId, options) => ({ page: options.page, per_page: options.perPage, total: 1, items: [{ subject_id: String(tabId) }] }));
   t.mock.method(engine, 'home', async () => ({ data: { banners: [] } }));
@@ -50,10 +55,14 @@ test('preserves existing API routes and response fields', async (t) => {
   assert.deepEqual(await response.json(), { query: 'Test', page: 2, results: [{ subject_id: '123', title: 'Title' }] });
   assert.deepEqual(searchArgs, ['Test', 2, 3]);
   assert.deepEqual(await (await handleRequest(req('/search/suggest?q=Test'), env)).json(), { suggestions: [{ title: 'Title', subject_id: '123', slug: 'title' }] });
+  assert.deepEqual(await (await handleRequest(req('/detail/123?detail_path=title-abc'), env)).json(), { subject_id: '123', title: 'Title', type: 'Movie' });
+  assert.deepEqual(detailArgs, ['123', 'title-abc']);
   assert.deepEqual(await (await handleRequest(req('/detail/123'), env)).json(), { subject_id: '123', title: 'Title', type: 'Movie' });
+  assert.deepEqual(detailArgs, ['123', null]);
   assert.deepEqual(await (await handleRequest(req('/episodes/123'), env)).json(), { subject_id: '123', seasons: [{ season: 1, episode_count: 3, resolutions: [] }] });
 
-  response = await handleRequest(req('/api/stream/123?se=1&ep=2'), env);
+  response = await handleRequest(req('/api/stream/123?se=1&ep=2&detail_path=title-abc'), env);
+  assert.deepEqual(streamArgs, ['123', 1, 2, 'title-abc']);
   assert.equal(response.headers.get('cache-control'), 'no-store');
   const streams = await response.json();
   assert.deepEqual({ id: streams.subject_id, season: streams.season, episode: streams.episode, count: streams.count }, { id: '123', season: 1, episode: 2, count: 1 });

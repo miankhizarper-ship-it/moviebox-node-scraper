@@ -19,6 +19,15 @@ export const WEB_USER_AGENT =
 // --- Upstream endpoints ------------------------------------------------------
 export const API_BASE = 'https://h5-api.aoneroom.com/wefeed-h5api-bff';
 export const NATIVE_API_BASE = 'https://api3.aoneroom.com';
+// Mobile BFF hosts only. The H5/web API has a different path and lives in web.js.
+export const NATIVE_API_BASES = [
+  NATIVE_API_BASE,
+  'https://api6.aoneroom.com',
+  'https://api5.aoneroom.com',
+  'https://api4.aoneroom.com',
+  'https://api4sg.aoneroom.com',
+  'https://api.inmoviebox.com',
+];
 export const BOOTSTRAP_URL =
   'https://apig.inmoviebox.com/wefeed-mobile-bff/tab/ranking-list?tabId=0&categoryType=4516404531735022304&page=1&perPage=1';
 export const STREAM_REFERER = 'https://moviebox.ph/';

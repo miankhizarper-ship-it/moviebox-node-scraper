@@ -8,6 +8,9 @@ workers_dev = true
 [assets]
 directory = "./demo-website"
 binding = "ASSETS"
+# Always send API requests to the Worker, even when static asset routing or
+# a future file in the asset directory would otherwise intercept the path.
+run_worker_first = ["/search", "/search/*", "/detail/*", "/episodes/*", "/api/*", "/movies", "/tv-series", "/home", "/health"]
 
 [observability]
 enabled = true

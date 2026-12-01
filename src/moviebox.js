@@ -7,19 +7,19 @@
  */
 
 import {
-  API_BASE,
   BOOTSTRAP_URL,
   MODERN_USER_AGENT,
   NATIVE_API_BASE,
+  NATIVE_API_BASES,
   SECRET_KEY_ALT_B64,
   SECRET_KEY_DEFAULT_B64,
-  STREAM_REFERER,
   TIMEOUTS,
   WEB_DOMAINS,
   WEB_USER_AGENT,
 } from './constants.js';
 import { base64ToBytes, base64ToUtf8, bytesToBase64, hmacMd5Bytes, md5Hex, randomHex, toBytes } from './crypto.js';
 import { HttpError, fetchWithTimeout, readJsonResponse } from './http.js';
+import { WebMovieBoxClient, webClientToken, webOrigin } from './web.js';
 
 // --- Request signing ---------------------------------------------------------
 
@@ -169,6 +169,9 @@ export class MovieBoxEngine {
     // Lazily initialize this on the first request instead.
     this.deviceId = null;
     this.bearerToken = null;
+    this.nativeBase = NATIVE_API_BASE;
+    this.nativeBootstrapRetryAt = 0;
+    this.web = new WebMovieBoxClient();
   }
 
   getDeviceId() {
@@ -178,80 +181,177 @@ export class MovieBoxEngine {
 
   async bootstrapToken(force = false) {
     if (this.bearerToken && !force) return this.bearerToken;
-
-    const headers = buildAuthHeaders('GET', BOOTSTRAP_URL, null, null, this.getDeviceId(), false);
-    const response = await fetchWithTimeout(BOOTSTRAP_URL, { method: 'GET', headers }, TIMEOUTS.api);
-    const xUser = response.headers.get('x-user');
-    // We only need the header. Release the upstream connection promptly.
-    await response.body?.cancel().catch(() => {});
-    if (!xUser) {
-      throw new HttpError(502, `Failed to bootstrap MovieBox token (upstream HTTP ${response.status})`);
+    if (!force && Date.now() < this.nativeBootstrapRetryAt) {
+      throw new HttpError(502, 'MovieBox mobile authentication is temporarily unavailable');
     }
+    if (force) this.bearerToken = null;
 
-    let tokenData;
+    const failures = [];
+    const tryHost = async (url, base, signal) => {
+      const hostname = new URL(url).hostname;
+      try {
+        // Every candidate must be signed for its own URL, using the same
+        // device identity as subsequent mobile API requests.
+        const headers = buildAuthHeaders('GET', url, null, null, this.getDeviceId(), false);
+        const response = await fetchWithTimeout(url, { method: 'GET', headers, signal, redirect: 'manual' }, 5_000);
+        const xUser = response.headers.get('x-user');
+        await response.body?.cancel().catch(() => {});
+        let token = null;
+        try {
+          const parsed = xUser && JSON.parse(xUser);
+          const value = typeof parsed === 'string' ? parsed : parsed?.token;
+          if (typeof value === 'string' && value.trim()) token = value.trim();
+        } catch {
+          // A malformed header must not stop other hosts from being tried.
+        }
+        if (response.ok && token) return { token, base };
+        failures.push(`${hostname}: HTTP ${response.status}, no guest token`);
+      } catch (error) {
+        if (!signal?.aborted) failures.push(`${hostname}: ${error.status === 504 ? 'timeout' : 'unreachable'}`);
+      }
+      throw new Error('Mobile bootstrap host did not provide a token');
+    };
+
+    // Preserve the existing host when it still works. If it is gone or is
+    // region-blocked, probe the known mobile BFF hosts concurrently instead
+    // of failing search at the first missing x-user header.
     try {
-      tokenData = JSON.parse(xUser);
+      const result = await tryHost(BOOTSTRAP_URL, NATIVE_API_BASE);
+      this.nativeBase = result.base;
+      this.bearerToken = result.token;
+      this.nativeBootstrapRetryAt = 0;
+      return result.token;
     } catch {
-      throw new HttpError(502, 'Malformed x-user header from upstream');
+      // Continue to the mobile host pool.
     }
 
-    const token = tokenData?.token;
-    if (!token) {
-      throw new HttpError(502, 'Empty token in upstream header');
+    const legacy = new URL(BOOTSTRAP_URL);
+    const suffix = `${legacy.pathname}${legacy.search}`;
+    const controllers = NATIVE_API_BASES.map(() => new AbortController());
+    try {
+      const attempts = NATIVE_API_BASES.map(async (base, index) => {
+        const signal = controllers[index].signal;
+        try {
+          return await tryHost(`${base}${suffix}`, base, signal);
+        } catch {
+          if (signal.aborted) throw new Error('Mobile bootstrap cancelled');
+          return tryHost(`${base}/wefeed-mobile-bff/tab-operating?page=1&tabId=0&version=`, base, signal);
+        }
+      });
+      const result = await Promise.any(attempts);
+      this.nativeBase = result.base;
+      this.bearerToken = result.token;
+      this.nativeBootstrapRetryAt = 0;
+      return result.token;
+    } catch {
+      // Avoid immediately repeating a full blocked-host sweep for every
+      // detail/stream/caption request in the same isolate. No I/O promise is
+      // shared across Worker requests; a later request retries after 30 s.
+      this.nativeBootstrapRetryAt = Date.now() + 30_000;
+      console.warn('[moviebox] mobile guest token unavailable:', failures.join('; '));
+      throw new HttpError(502, 'MovieBox mobile authentication is unavailable');
+    } finally {
+      controllers.forEach((controller) => controller.abort());
     }
-
-    this.bearerToken = token;
-    return token;
   }
 
   async apiRequest(method, pathOrUrl, bodyDict = null, useToken = true, retryAuth = true) {
-    const fullUrl = /^https?:\/\//.test(pathOrUrl) ? pathOrUrl : `${NATIVE_API_BASE}${pathOrUrl}`;
+    // Keep a per-request snapshot: another concurrent request may refresh the
+    // isolate's token while this request is probing alternative hosts.
+    const requestToken = useToken ? (this.bearerToken || await this.bootstrapToken()) : null;
 
-    if (useToken && !this.bearerToken) {
-      await this.bootstrapToken();
+    const absolute = /^https?:\/\//.test(pathOrUrl);
+    const bases = absolute ? [null] : [this.nativeBase, ...NATIVE_API_BASES.filter((base) => base !== this.nativeBase)];
+    const bodyStr = bodyDict !== null && bodyDict !== undefined ? JSON.stringify(bodyDict) : null;
+    const upperMethod = method.toUpperCase();
+    const errors = [];
+
+    const attempt = async (base, signal) => {
+      const fullUrl = absolute ? pathOrUrl : `${base}${pathOrUrl}`;
+      try {
+        const headers = buildAuthHeaders(upperMethod, fullUrl, bodyStr, requestToken, this.getDeviceId(), false);
+        const response = await fetchWithTimeout(fullUrl, {
+          method: upperMethod,
+          headers,
+          body: upperMethod === 'POST' && bodyStr ? bodyStr : undefined,
+          signal,
+          redirect: 'manual',
+        }, TIMEOUTS.api);
+        if (response.status !== 200) {
+          await response.body?.cancel().catch(() => {});
+          throw new HttpError(response.status, `Upstream HTTP ${response.status}`);
+        }
+        const data = await readJsonResponse(response);
+        // Some hosts return HTTP 200 with a MovieBox error envelope. Do not
+        // mistake it for a successful response and mask a healthy alternate.
+        if (!data || typeof data !== 'object' || Array.isArray(data) || (data.code != null && Number(data.code) !== 0)) {
+          throw new HttpError(502, 'Invalid MovieBox mobile API response');
+        }
+        return { data, base };
+      } catch (error) {
+        if (!signal?.aborted) errors.push({ host: new URL(fullUrl).hostname, status: error.status });
+        throw error;
+      }
+    };
+
+    try {
+      const result = await attempt(bases[0]);
+      return result.data;
+    } catch (error) {
+      // Mobile guest credentials may expire. Refresh exactly once before
+      // continuing, instead of exposing an upstream 401 to the browser.
+      if (useToken && retryAuth && [401, 441].includes(error.status)) {
+        await this.bootstrapToken(true);
+        return this.apiRequest(method, pathOrUrl, bodyDict, useToken, false);
+      }
     }
 
-    const bodyStr = bodyDict !== null && bodyDict !== undefined ? JSON.stringify(bodyDict) : null;
-    const headers = buildAuthHeaders(method, fullUrl, bodyStr, useToken ? this.bearerToken : null, this.getDeviceId(), false);
-    const upperMethod = method.toUpperCase();
+    const alternatives = bases.slice(1);
+    if (alternatives.length) {
+      const controllers = alternatives.map(() => new AbortController());
+      try {
+        const result = await Promise.any(alternatives.map((base, index) => attempt(base, controllers[index].signal)));
+        this.nativeBase = result.base;
+        return result.data;
+      } catch {
+        // All mobile hosts failed. The caller can fall back to the web API.
+      } finally {
+        controllers.forEach((controller) => controller.abort());
+      }
+    }
 
-    const response = await fetchWithTimeout(
-      fullUrl,
-      {
-        method: upperMethod,
-        headers,
-        body: upperMethod === 'POST' && bodyStr ? bodyStr : undefined,
-      },
-      TIMEOUTS.api,
-    );
-
-    if ([401, 441].includes(response.status) && retryAuth) {
-      await response.body?.cancel().catch(() => {});
+    if (useToken && retryAuth && errors.some((error) => [401, 441].includes(error.status))) {
       await this.bootstrapToken(true);
       return this.apiRequest(method, pathOrUrl, bodyDict, useToken, false);
     }
-
-    if (response.status !== 200) {
-      await response.body?.cancel().catch(() => {});
-      throw new HttpError(502, `API returned HTTP ${response.status}`);
-    }
-
-    return readJsonResponse(response);
+    console.warn('[moviebox] mobile API unavailable:', errors.map((error) => `${error.host}: ${error.status || 'unreachable'}`).join('; '));
+    throw new HttpError(502, 'MovieBox mobile API is unavailable');
   }
 
   async search(query, page = 1, perPage = 20) {
-    const payload = { keyword: query, page, perPage };
-    const data = await this.apiRequest('POST', '/wefeed-mobile-bff/subject-api/search', payload).then(
-      (body) => body?.data || {},
-    );
-    const rawItems = data.items || data.list || [];
+    let rawItems;
+    try {
+      const payload = { keyword: query, page, perPage };
+      const data = await this.apiRequest('POST', '/wefeed-mobile-bff/subject-api/search', payload);
+      rawItems = data?.data?.items ?? data?.data?.list;
+      if (!Array.isArray(rawItems)) throw new HttpError(502, 'Invalid mobile search response');
+    } catch {
+      // The mobile guest bootstrap host is often unavailable from Cloudflare
+      // regions. H5 uses a different endpoint and its own anonymous token.
+      console.warn('[moviebox] mobile search unavailable; trying the web API');
+      try {
+        rawItems = await this.web.search(query, page, perPage);
+      } catch {
+        throw new HttpError(502, 'MovieBox search is unavailable from this deployment. Please try again later.');
+      }
+    }
 
-    return rawItems.map((item) => {
+    return rawItems.filter((item) => item && typeof item === 'object').map((item) => {
       const sub = item.subject || item;
       return {
         subject_id: String(sub.subjectId ?? ''),
         title: sub.title,
-        type: sub.subjectType === 1 ? 'Movie' : 'Series',
+        type: Number(sub.subjectType) === 1 ? 'Movie' : 'Series',
         subject_type: sub.subjectType,
         release_date: sub.releaseDate,
         imdb_rating: sub.imdbRatingValue,
@@ -263,19 +363,36 @@ export class MovieBoxEngine {
     });
   }
 
-  async getDetails(subjectId) {
-    const data = await this.apiRequest(
-      'GET',
-      `/wefeed-mobile-bff/subject-api/get?subjectId=${encodeURIComponent(subjectId)}`,
-    ).then((body) => body?.data || {});
+  async getDetails(subjectId, requestedDetailPath = null) {
+    let data;
+    try {
+      const response = await this.apiRequest(
+        'GET',
+        `/wefeed-mobile-bff/subject-api/get?subjectId=${encodeURIComponent(subjectId)}`,
+      );
+      data = response?.data;
+      if (!data || typeof data !== 'object' || !data.subjectId) throw new HttpError(502, 'Invalid mobile detail response');
+    } catch {
+      if (!requestedDetailPath) {
+        throw new HttpError(502, 'MovieBox details are unavailable. Retry with detail_path from search results.');
+      }
+      try {
+        data = await this.web.detail(requestedDetailPath);
+        if (String(data.subjectId ?? '') !== String(subjectId)) {
+          throw new HttpError(502, 'MovieBox detail does not match subject_id');
+        }
+      } catch {
+        throw new HttpError(502, 'MovieBox details are unavailable from this deployment.');
+      }
+    }
     const detailUrl = data.detailUrl || '';
-    const detailPath = detailUrl.includes('/') ? detailUrl.split('/').pop() : detailUrl;
+    const detailPath = data.detailPath || (detailUrl.includes('/') ? detailUrl.split('/').pop() : detailUrl) || requestedDetailPath;
 
     return {
       subject_id: String(data.subjectId ?? ''),
       title: data.title,
       subject_type: data.subjectType,
-      type: data.subjectType === 1 ? 'Movie' : 'Series',
+      type: Number(data.subjectType) === 1 ? 'Movie' : 'Series',
       description: data.description,
       release_date: data.releaseDate,
       duration: data.duration,
@@ -317,8 +434,9 @@ export class MovieBoxEngine {
       `?subjectId=${encodeURIComponent(subjectId)}&se=${season}&ep=${episode}` +
       `&detailPath=${encodeURIComponent(detailPath)}` +
       '&streamSignType=1&supportCodecs%5Bhevc%5D=1&supportCodecs%5Bh264%5D=1';
+    const origin = webOrigin(domain);
     const referer =
-      `${domain}/movies/${encodeURIComponent(detailPath)}` +
+      `${origin}/movies/${encodeURIComponent(detailPath)}` +
       `?id=${encodeURIComponent(subjectId)}&type=/movie/detail&detailSe=&detailEp=&lang=en`;
 
     const response = await fetchWithTimeout(
@@ -334,6 +452,8 @@ export class MovieBoxEngine {
           'x-vip-restrict': '0',
           'x-no-high-risk-restrict': '0',
           'x-source': 'moviebox',
+          'x-client-token': webClientToken(),
+          Origin: origin,
           Authorization: `Bearer ${token}`,
         },
         signal,
@@ -342,7 +462,8 @@ export class MovieBoxEngine {
     );
 
     if (response.status !== 200) {
-      throw new Error(`${domain} returned HTTP ${response.status}`);
+      await response.body?.cancel().catch(() => {});
+      throw new HttpError(response.status, `Web playback returned HTTP ${response.status}`);
     }
 
     const data = await readJsonResponse(response, { timeoutMs: TIMEOUTS.streamProbe });
@@ -370,8 +491,8 @@ export class MovieBoxEngine {
         duration_sec: st.duration,
         headers: {
           'User-Agent': 'Mozilla/5.0',
-          Referer: `${domain}/`,
-          Origin: domain,
+          Referer: referer,
+          Origin: origin,
         },
       });
     }
@@ -398,8 +519,8 @@ export class MovieBoxEngine {
         cookie,
         headers: {
           'User-Agent': 'Mozilla/5.0',
-          Referer: `${domain}/`,
-          Origin: domain,
+          Referer: referer,
+          Origin: origin,
         },
       });
     }
@@ -421,38 +542,66 @@ export class MovieBoxEngine {
       }
     }
 
-    const token = await this.bootstrapToken();
+    let mobileToken = null;
+    try {
+      mobileToken = await this.bootstrapToken();
+    } catch {
+      // Web playback can still work when all mobile bootstrap hosts fail.
+    }
+    let webToken = this.web.token;
+    if (!webToken && !mobileToken) {
+      try {
+        webToken = await this.web.bootstrapToken();
+      } catch {
+        throw new HttpError(502, 'MovieBox playback is unavailable from this deployment.');
+      }
+    }
     const streams = [];
     const seen = new Set();
 
-    // Probe every web mirror in parallel and keep the first one that answers,
-    // then cancel the rest. Sequentially this could take 7 x timeout seconds,
-    // which is far too slow for a serverless request.
-    const controllers = WEB_DOMAINS.map(() => new AbortController());
-    const attempts = WEB_DOMAINS.map((domain, index) =>
-      this.fetchWebStreams(domain, {
-        subjectId,
-        season,
-        episode,
-        detailPath: resolvedDetailPath,
-        token,
-        signal: controllers[index].signal,
-      }),
-    );
-
-    try {
-      const winner = await Promise.any(attempts).catch(() => null);
-      if (winner) {
-        streams.push(...winner.streams);
-        winner.seen.forEach((url) => seen.add(url));
+    // Keep the old mobile-token behavior as a fallback, but prefer the H5
+    // token when one was minted by web search. They are distinct credentials.
+    const probeWeb = async (token) => {
+      const controllers = WEB_DOMAINS.map(() => new AbortController());
+      const attempts = WEB_DOMAINS.map((domain, index) =>
+        this.fetchWebStreams(domain, {
+          subjectId,
+          season,
+          episode,
+          detailPath: resolvedDetailPath,
+          token,
+          signal: controllers[index].signal,
+        }),
+      );
+      try {
+        return { winner: await Promise.any(attempts), authFailure: false };
+      } catch (error) {
+        const authFailure = error?.errors?.some((cause) => [401, 403, 441].includes(cause?.status)) || false;
+        return { winner: null, authFailure };
+      } finally {
+        controllers.forEach((controller) => controller.abort());
       }
-    } finally {
-      controllers.forEach((controller) => controller.abort());
+    };
+
+    let probe = await probeWeb(webToken || mobileToken);
+    if (!probe.winner && (!webToken || probe.authFailure)) {
+      try {
+        // If a mobile token did not work, try a web guest token. If a cached
+        // web token was rejected, refresh it once before retrying the mirrors.
+        webToken = await this.web.bootstrapToken(Boolean(webToken));
+        probe = await probeWeb(webToken);
+      } catch {
+        // Native playback may still provide streams below.
+      }
+    }
+    if (probe.winner) {
+      streams.push(...probe.winner.streams);
+      probe.winner.seen.forEach((url) => seen.add(url));
     }
 
     try {
       const nativeUrl = `/wefeed-mobile-bff/subject-api/play-info?subjectId=${encodeURIComponent(subjectId)}&se=${season}&ep=${episode}`;
-      const nativeData = await this.apiRequest('GET', nativeUrl).then((body) => body?.data || {});
+      const nativeData = mobileToken ? await this.apiRequest('GET', nativeUrl).then((body) => body?.data || {}) : {};
       for (const st of nativeData.streams || []) {
         const rawUrl = st.url;
         if (!rawUrl || rawUrl.includes('b164fbfb4347792950bdfbfb563d39d9')) continue;
@@ -547,28 +696,10 @@ export class MovieBoxEngine {
   }
 
   async searchSuggest(query) {
-    const response = await fetchWithTimeout(
-      `${API_BASE}/subject/search-suggest`,
-      {
-        method: 'POST',
-        headers: {
-          'User-Agent': WEB_USER_AGENT,
-          Referer: STREAM_REFERER,
-          Accept: 'application/json',
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ keyword: query, perPage: 10 }),
-      },
-      TIMEOUTS.api,
-    );
-
-    if (!response.ok) {
-      throw new HttpError(502, `Suggest upstream returned HTTP ${response.status}`);
-    }
-
-    const data = await readJsonResponse(response, { allowInvalid: true });
-    const raw = data?.data?.items || [];
-    return raw.map((item) => {
+    // Suggestions can be public and can also mint a web guest token. Try the
+    // H5 mirrors rather than relying on one host, which may return 429/403.
+    const raw = await this.web.suggest(query);
+    return raw.filter((item) => item && typeof item === 'object').map((item) => {
       const sub = item.subject || {};
       return {
         title: sub.title || item.word || item.title,
@@ -580,31 +711,17 @@ export class MovieBoxEngine {
 
   /** Movies (tabId 2) and TV series (tabId 5) feeds. */
   async browse(tabId, { page = 1, perPage = 24, sort = 'RECOMMEND' } = {}) {
-    const response = await fetchWithTimeout(
-      `${API_BASE}/subject/filter`,
-      {
-        method: 'POST',
-        headers: {
-          'User-Agent': WEB_USER_AGENT,
-          Referer: STREAM_REFERER,
-          Accept: 'application/json',
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          tabId,
-          filter: { sort, genre: 'ALL', country: 'ALL', year: 'ALL', language: 'ALL' },
-          page,
-          perPage,
-        }),
+    const data = await this.web.request('/subject/filter', {
+      method: 'POST',
+      body: {
+        tabId,
+        filter: { sort, genre: 'ALL', country: 'ALL', year: 'ALL', language: 'ALL' },
+        page,
+        perPage,
       },
-      TIMEOUTS.api,
-    );
-
-    if (!response.ok) {
-      throw new HttpError(502, `Browse upstream returned HTTP ${response.status}`);
-    }
-
-    const data = await readJsonResponse(response, { allowInvalid: true });
+      authenticated: false,
+      validate: (value) => Array.isArray(value?.data?.items ?? value?.data?.subjects),
+    });
     const raw = data?.data?.items || data?.data?.subjects || [];
 
     return {
@@ -623,24 +740,10 @@ export class MovieBoxEngine {
   }
 
   async home() {
-    const response = await fetchWithTimeout(
-      `${API_BASE}/home?host=moviebox.ph`,
-      {
-        method: 'GET',
-        headers: {
-          'User-Agent': WEB_USER_AGENT,
-          Referer: STREAM_REFERER,
-          Accept: 'application/json',
-        },
-      },
-      TIMEOUTS.api,
-    );
-
-    if (!response.ok) {
-      throw new HttpError(502, `Home upstream returned HTTP ${response.status}`);
-    }
-
-    return readJsonResponse(response, { allowInvalid: true });
+    return this.web.request('/home?host=moviebox.ph', {
+      authenticated: false,
+      validate: (value) => Boolean(value?.data && typeof value.data === 'object'),
+    });
   }
 }
 

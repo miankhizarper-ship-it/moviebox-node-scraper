@@ -76,3 +76,35 @@ test('a late response for an older selection cannot overwrite the newer title', 
     dom.window.close();
   }
 });
+
+test('demo passes the search detail_path to detail and stream requests', async () => {
+  const calls = [];
+  const dom = createPage(async (url) => {
+    calls.push(url);
+    if (url.startsWith('/search?')) return json({ results: [{ subject_id: '123', title: 'Avatar', detail_path: 'avatar-abc' }] });
+    if (url === '/detail/123?detail_path=avatar-abc') return json({ title: 'Avatar' });
+    if (url === '/api/stream/123?detail_path=avatar-abc') return json({ streams: [] });
+    if (url === '/api/stream/123/captions') return json({ captions: [] });
+    throw new Error(`Unexpected URL ${url}`);
+  });
+  try {
+    await waitFor(() => dom.window.document.querySelector('#movieTitle').textContent === 'Avatar');
+    assert.ok(calls.includes('/detail/123?detail_path=avatar-abc'));
+    assert.ok(calls.includes('/api/stream/123?detail_path=avatar-abc'));
+  } finally {
+    dom.window.close();
+  }
+});
+
+test('demo distinguishes missing API routes from an unavailable upstream', async () => {
+  for (const [status, expected] of [[404, /Search API not found/], [502, /MovieBox search is temporarily unavailable/]]) {
+    const dom = createPage(async () => new Response('error', { status }));
+    dom.window.console.error = () => {};
+    try {
+      await waitFor(() => expected.test(dom.window.document.querySelector('#resultsGrid').textContent));
+      assert.match(dom.window.document.querySelector('#resultsGrid').textContent, expected);
+    } finally {
+      dom.window.close();
+    }
+  }
+});

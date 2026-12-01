@@ -1,0 +1,22 @@
+name = "moviebox-scraper"
+main = "src/index.js"
+compatibility_date = "2025-11-01"
+workers_dev = true
+
+# Static UI. The assets service serves / and matching files directly; API
+# routes and /demo/* are handled by the Worker in src/index.js.
+[assets]
+directory = "./demo-website"
+binding = "ASSETS"
+
+[observability]
+enabled = true
+
+[vars]
+# Restrict the API to your own front end, e.g. "https://moviebox.example.com".
+CORS_ORIGIN = "*"
+
+# The media proxy is disabled until one of these is configured:
+#   PROXY_SECRET        - recommended; set with `wrangler secret put PROXY_SECRET`
+#   ALLOWED_PROXY_HOSTS - optional comma-separated hostname suffix allowlist
+# See README.md before exposing the proxy to the public internet.

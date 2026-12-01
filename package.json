@@ -3,13 +3,25 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "MovieBox scraper and API implemented in Node.js for Vercel deployment",
+  "description": "MovieBox scraper and API for Cloudflare Workers, Pages and Node.js",
   "main": "server.js",
+  "engines": {
+    "node": ">=22.12.0"
+  },
   "scripts": {
     "dev": "node server.js",
-    "start": "node server.js"
+    "start": "node server.js",
+    "cf:dev": "wrangler dev --ip 0.0.0.0",
+    "cf:deploy": "wrangler deploy",
+    "cf:check": "wrangler deploy --dry-run",
+    "pages:dev": "wrangler pages dev demo-website --ip 0.0.0.0",
+    "test": "node --test"
   },
   "dependencies": {
     "express": "^4.19.2"
+  },
+  "devDependencies": {
+    "jsdom": "^26.1.0",
+    "wrangler": "^4.170.0"
   }
 }

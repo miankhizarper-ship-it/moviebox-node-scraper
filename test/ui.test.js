@@ -1,0 +1,78 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { JSDOM } from 'jsdom';
+
+const html = await readFile(new URL('../demo-website/index.html', import.meta.url), 'utf8');
+const script = await readFile(new URL('../demo-website/script.js', import.meta.url), 'utf8');
+const json = (value) => new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json' } });
+
+function createPage(fetchImpl) {
+  const dom = new JSDOM(html, { url: 'https://site.example/demo/', runScripts: 'outside-only' });
+  dom.window.fetch = fetchImpl;
+  dom.window.HTMLMediaElement.prototype.pause = () => {};
+  dom.window.HTMLMediaElement.prototype.load = () => {};
+  dom.window.HTMLMediaElement.prototype.play = () => Promise.resolve();
+  dom.window.eval(script);
+  return dom;
+}
+
+async function waitFor(predicate) {
+  const deadline = Date.now() + 2000;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error('Timed out waiting for the UI');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+test('demo renders upstream text safely and uses API-issued proxy URLs', async () => {
+  const calls = [];
+  const title = '<img src=x onerror=alert(1)>';
+  const dom = createPage(async (url) => {
+    calls.push(url);
+    if (url.startsWith('/search?')) return json({ results: [{ subject_id: '123', title, type: 'Movie', cover: 'https://cdn.example/poster.jpg' }] });
+    if (url === '/detail/123') return json({ title: 'Chosen movie', type: 'Movie', release_date: '2024-01-01' });
+    if (url === '/api/stream/123') return json({ streams: [{ url: 'https://cdn.example/movie.mp4', format: 'MP4', quality: 720, source: '<script>bad()</script>', proxy_url: '/api/proxy/stream?url=signed&exp=123&sig=abc' }] });
+    if (url === '/api/stream/123/captions') return json({ captions: [{ url: 'https://cdn.example/en.srt', language: 'English', code: 'en', proxy_url: '/api/proxy/caption?url=signed&exp=123&sig=abc' }] });
+    throw new Error(`Unexpected URL ${url}`);
+  });
+  try {
+    const { document } = dom.window;
+    await waitFor(() => document.querySelector('#subtitleSelect').options.length === 2);
+    assert.equal(document.querySelector('h4').textContent, title);
+    assert.equal(document.querySelector('h4 img'), null);
+    assert.equal(document.querySelector('.stream-left small').textContent, '<script>bad()</script>');
+    assert.equal(document.querySelector('.stream-left script'), null);
+    assert.equal(document.querySelector('.result-card').tagName, 'BUTTON');
+    assert.equal(document.querySelector('#movieTitle').textContent, 'Chosen movie');
+    assert.equal(document.querySelector('#videoPlayer').getAttribute('src'), '/api/proxy/stream?url=signed&exp=123&sig=abc');
+    assert.equal(document.querySelector('#subtitleSelect').options[1].value, '/api/proxy/caption?url=signed&exp=123&sig=abc');
+    assert.equal(calls.filter((call) => call.startsWith('/detail/')).length, 1);
+  } finally {
+    dom.window.close();
+  }
+});
+
+test('a late response for an older selection cannot overwrite the newer title', async () => {
+  let releaseOldDetail;
+  const oldDetail = new Promise((resolve) => { releaseOldDetail = resolve; });
+  const dom = createPage(async (url) => {
+    if (url.startsWith('/search?')) return json({ results: [{ subject_id: '1', title: 'First' }, { subject_id: '2', title: 'Second' }] });
+    if (url === '/detail/1') return oldDetail;
+    if (url === '/detail/2') return json({ title: 'Second chosen' });
+    if (/^\/api\/stream\/[12]\/captions$/.test(url)) return json({ captions: [] });
+    if (/^\/api\/stream\/[12]$/.test(url)) return json({ streams: [] });
+    throw new Error(`Unexpected URL ${url}`);
+  });
+  try {
+    const { document } = dom.window;
+    await waitFor(() => document.querySelectorAll('.result-card').length === 2);
+    document.querySelectorAll('.result-card')[1].click();
+    await waitFor(() => document.querySelector('#movieTitle').textContent === 'Second chosen');
+    releaseOldDetail(json({ title: 'First arrived late' }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(document.querySelector('#movieTitle').textContent, 'Second chosen');
+  } finally {
+    dom.window.close();
+  }
+});

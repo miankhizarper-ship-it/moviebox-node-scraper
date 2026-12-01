@@ -224,6 +224,10 @@ button, input, select {
 }
 
 .result-card {
+  width: 100%;
+  padding: 0;
+  color: inherit;
+  text-align: left;
   background: rgba(255,255,255,0.02);
   border: 1px solid var(--line);
   border-radius: 16px;
@@ -235,6 +239,16 @@ button, input, select {
 .result-card:hover {
   transform: translateY(-2px);
   border-color: rgba(56, 189, 248, 0.4);
+}
+
+button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 3px;
+}
+
+.empty {
+  color: var(--muted);
+  padding: 12px 4px;
 }
 
 .result-card img {

@@ -8,7 +8,7 @@
  * an alternative for existing clients that construct their own proxy URLs.
  */
 
-import { STREAM_REFERER, TIMEOUTS, WEB_USER_AGENT } from './constants.js';
+import { MODERN_USER_AGENT, NATIVE_API_BASE, STREAM_REFERER, TIMEOUTS, WEB_DOMAINS, WEB_USER_AGENT } from './constants.js';
 import { hmacSha256Hex, timingSafeEqualHex } from './crypto.js';
 import { HttpError, corsHeaders, errorResponse, fetchWithTimeout, jsonResponse, readTextWithLimits } from './http.js';
 
@@ -16,6 +16,7 @@ const MAX_URL_LENGTH = 4096;
 const MAX_CAPTION_BYTES = 5 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
 const SIGNATURE_TTL_SECONDS = 6 * 60 * 60;
+const MEDIA_ORIGINS = new Set([...WEB_DOMAINS, NATIVE_API_BASE, STREAM_REFERER].map((value) => new URL(value).origin));
 
 function parseAllowlist(value) {
   if (!value) return null;
@@ -75,16 +76,46 @@ function assertProxyConfigured(env) {
   }
 }
 
-function signatureMessage(endpoint, targetUrl, expiresAt) {
-  return `${endpoint}\n${expiresAt}\n${targetUrl}`;
+function checkedMediaContext(referer = '', origin = '') {
+  if (!referer && !origin) return { referer: '', origin: '' };
+  if (typeof referer !== 'string' || typeof origin !== 'string' || !referer || referer.length > 2048 || origin.length > 255 || /[\r\n]/.test(referer + origin)) {
+    throw new HttpError(403, 'Invalid media referer');
+  }
+  let parsed;
+  try {
+    parsed = new URL(referer);
+  } catch {
+    throw new HttpError(403, 'Invalid media referer');
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password || !MEDIA_ORIGINS.has(parsed.origin)) {
+    throw new HttpError(403, 'Invalid media referer');
+  }
+  if (origin && origin !== parsed.origin) throw new HttpError(403, 'Invalid media origin');
+  return { referer, origin };
+}
+
+function signatureMessage(endpoint, targetUrl, expiresAt, { referer = '', origin = '' } = {}) {
+  const original = `${endpoint}\n${expiresAt}\n${targetUrl}`;
+  // Keep previously issued proxy URLs valid until their normal expiry.
+  return referer || origin ? `${original}\n${referer}\n${origin}` : original;
 }
 
 /** Build a time-limited proxy URL for a URL returned by the upstream API. */
-export async function buildProxyUrl(env, endpoint, targetUrl) {
+export async function buildProxyUrl(env, endpoint, targetUrl, mediaHeaders = {}) {
   const params = new URLSearchParams({ url: targetUrl });
   if (env.PROXY_SECRET) {
+    let context = { referer: '', origin: '' };
+    if (endpoint === '/api/proxy/stream') {
+      try {
+        context = checkedMediaContext(mediaHeaders.Referer || mediaHeaders.referer || '', mediaHeaders.Origin || mediaHeaders.origin || '');
+      } catch {
+        // Never sign an untrusted or malformed forwarding header.
+      }
+    }
+    if (context.referer) params.set('ref', context.referer);
+    if (context.origin) params.set('origin', context.origin);
     const expiresAt = Math.floor(Date.now() / 1000) + SIGNATURE_TTL_SECONDS;
-    const signature = await hmacSha256Hex(env.PROXY_SECRET, signatureMessage(endpoint, targetUrl, expiresAt));
+    const signature = await hmacSha256Hex(env.PROXY_SECRET, signatureMessage(endpoint, targetUrl, expiresAt, context));
     params.set('exp', String(expiresAt));
     params.set('sig', signature);
   }
@@ -92,7 +123,13 @@ export async function buildProxyUrl(env, endpoint, targetUrl) {
 }
 
 async function assertProxySignature(env, endpoint, targetUrl, params) {
-  if (!env.PROXY_SECRET) return;
+  const referer = params.get('ref') || '';
+  const origin = params.get('origin') || '';
+  if (!env.PROXY_SECRET) {
+    if (referer || origin) throw new HttpError(403, 'Media headers require a signed proxy URL');
+    return { referer: '', origin: '' };
+  }
+  const context = checkedMediaContext(referer, origin);
   const expires = params.get('exp') || '';
   const signature = params.get('sig') || '';
   const now = Math.floor(Date.now() / 1000);
@@ -100,8 +137,9 @@ async function assertProxySignature(env, endpoint, targetUrl, params) {
     throw new HttpError(403, 'Proxy signature is missing or expired');
   }
   if (!/^[a-f0-9]{32}$/.test(signature)) throw new HttpError(403, 'Invalid proxy signature');
-  const expected = await hmacSha256Hex(env.PROXY_SECRET, signatureMessage(endpoint, targetUrl, expires));
+  const expected = await hmacSha256Hex(env.PROXY_SECRET, signatureMessage(endpoint, targetUrl, expires, context));
   if (!timingSafeEqualHex(signature, expected)) throw new HttpError(403, 'Invalid proxy signature');
+  return context;
 }
 
 /** Do not let an upstream redirect bypass the target checks or allowlist. */
@@ -130,9 +168,15 @@ export async function proxyStream(request, env = {}) {
   const rawUrl = requestUrl.searchParams.get('url');
   assertProxyConfigured(env);
   validateProxyTarget(rawUrl, env);
-  await assertProxySignature(env, '/api/proxy/stream', rawUrl, requestUrl.searchParams);
+  const context = await assertProxySignature(env, '/api/proxy/stream', rawUrl, requestUrl.searchParams);
 
-  const headers = new Headers({ 'User-Agent': WEB_USER_AGENT, Accept: '*/*', Referer: STREAM_REFERER });
+  const isNative = context.referer && new URL(context.referer).origin === NATIVE_API_BASE;
+  const headers = new Headers({
+    'User-Agent': isNative ? MODERN_USER_AGENT : WEB_USER_AGENT,
+    Accept: '*/*',
+    Referer: context.referer || STREAM_REFERER,
+  });
+  if (context.origin) headers.set('Origin', context.origin);
   for (const name of ['range', 'if-range', 'if-none-match', 'if-modified-since']) {
     const value = request.headers.get(name);
     if (value) headers.set(name, value);

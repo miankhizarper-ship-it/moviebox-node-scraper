@@ -44,10 +44,12 @@ test('preserves existing API routes and response fields', async (t) => {
   t.mock.method(engine, 'searchSuggest', async () => [{ title: 'Title', subject_id: '123', slug: 'title' }]);
   let detailArgs;
   t.mock.method(engine, 'getDetails', async (...args) => { detailArgs = args; return { subject_id: args[0], title: 'Title', type: 'Movie' }; });
-  t.mock.method(engine, 'getEpisodes', async () => [{ season: 1, episode_count: 3, resolutions: [] }]);
+  let episodeArgs;
+  t.mock.method(engine, 'getEpisodes', async (...args) => { episodeArgs = args; return [{ season: 1, episode_count: 3, resolutions: [] }]; });
   let streamArgs;
-  t.mock.method(engine, 'getStreams', async (...args) => { streamArgs = args; return [{ url: 'https://cdn.example/movie.mp4', format: 'MP4', quality: '720p', source: 'web' }]; });
-  t.mock.method(engine, 'getSubtitles', async () => [{ url: 'https://cdn.example/subtitle.srt', language: 'English', code: 'en' }]);
+  t.mock.method(engine, 'getStreams', async (...args) => { streamArgs = args; return [{ url: 'https://cdn.example/movie.mp4', format: 'MP4', quality: '720p', source: 'web', headers: { Referer: 'https://movieboxonline.net/movies/title-abc', Origin: 'https://movieboxonline.net' } }]; });
+  let captionArgs;
+  t.mock.method(engine, 'getSubtitles', async (...args) => { captionArgs = args; return [{ url: 'https://cdn.example/subtitle.srt', language: 'English', code: 'en' }]; });
   t.mock.method(engine, 'browse', async (tabId, options) => ({ page: options.page, per_page: options.perPage, total: 1, items: [{ subject_id: String(tabId) }] }));
   t.mock.method(engine, 'home', async () => ({ data: { banners: [] } }));
 
@@ -60,6 +62,9 @@ test('preserves existing API routes and response fields', async (t) => {
   assert.deepEqual(await (await handleRequest(req('/detail/123'), env)).json(), { subject_id: '123', title: 'Title', type: 'Movie' });
   assert.deepEqual(detailArgs, ['123', null]);
   assert.deepEqual(await (await handleRequest(req('/episodes/123'), env)).json(), { subject_id: '123', seasons: [{ season: 1, episode_count: 3, resolutions: [] }] });
+  assert.deepEqual(episodeArgs, ['123', null]);
+  await handleRequest(req('/episodes/123?detail_path=title-abc'), env);
+  assert.deepEqual(episodeArgs, ['123', 'title-abc']);
 
   response = await handleRequest(req('/api/stream/123?se=1&ep=2&detail_path=title-abc'), env);
   assert.deepEqual(streamArgs, ['123', 1, 2, 'title-abc']);
@@ -69,13 +74,19 @@ test('preserves existing API routes and response fields', async (t) => {
   assert.equal(streams.streams[0].url, 'https://cdn.example/movie.mp4');
   assert.match(streams.streams[0].proxy_url, /^\/api\/proxy\/stream\?url=/);
   assert.match(streams.streams[0].proxy_url, /&exp=\d+&sig=[a-f0-9]{32}$/);
+  const signedStream = new URL(streams.streams[0].proxy_url, 'https://example.test');
+  assert.equal(signedStream.searchParams.get('ref'), 'https://movieboxonline.net/movies/title-abc');
+  assert.equal(signedStream.searchParams.get('origin'), 'https://movieboxonline.net');
 
-  response = await handleRequest(req('/api/stream/123/captions'), env);
+  response = await handleRequest(req('/api/stream/123/captions?se=1&ep=2&stream_id=456&detail_path=title-abc&format=dash'), env);
+  assert.deepEqual(captionArgs, ['123', '456', 1, 2, 'title-abc', 'DASH']);
   const captions = await response.json();
   assert.equal(captions.count, 1);
   assert.equal(captions.captions[0].url, 'https://cdn.example/subtitle.srt');
   assert.match(captions.captions[0].proxy_url, /^\/api\/proxy\/caption\?/);
   assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.equal((await handleRequest(req('/api/stream/123/captions?format=bad'), env)).status, 400);
+  assert.equal((await handleRequest(req('/episodes/123?detail_path=bad%20path'), env)).status, 400);
 
   assert.equal((await (await handleRequest(req('/movies'), env)).json()).items[0].subject_id, '2');
   assert.equal((await (await handleRequest(req('/tv-series'), env)).json()).items[0].subject_id, '5');

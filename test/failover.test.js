@@ -130,11 +130,11 @@ test('all native bootstrap hosts can fail while H5 search succeeds with the same
     type: 'Movie',
     subject_type: 1,
     release_date: '2009-12-18',
-    imdb_rating: undefined,
-    genre: undefined,
+    imdb_rating: null,
+    genre: null,
     cover: 'https://cdn.example/avatar.jpg',
     detail_path: searchItem.detailPath,
-    language: undefined,
+    language: null,
   }]);
   assert.ok(calls.some((call) => call.url.href === BOOTSTRAP_URL));
   assert.ok(calls.some((call) => call.url.pathname.endsWith('/subject/search')));
@@ -218,7 +218,7 @@ test('search suggestions skip a rate-limited H5 host and retain the existing res
   });
   assert.deepEqual(await engine.searchSuggest('Avatar'), [
     { title: 'Avatar', slug: 'avatar-abc', subject_id: '123' },
-    { title: 'Avatar 2', slug: undefined, subject_id: '' },
+    { title: 'Avatar 2', slug: null, subject_id: '' },
   ]);
   assert.deepEqual(seen, [WEB_API_BASES[0], WEB_API_BASES[1]]);
   assert.equal(engine.web.token, 'web-token');
@@ -248,7 +248,7 @@ test('browse and home keep their response shapes when the primary H5 host return
     per_page: 5,
     total: 10,
     items: [{ title: 'Avatar', subject_id: searchItem.subjectId, detail_path: searchItem.detailPath,
-      cover: 'https://cdn.example/avatar.jpg', rating: undefined, year: '2009' }],
+      cover: 'https://cdn.example/avatar.jpg', rating: null, year: '2009' }],
   });
   engine.web.preferredBase = null;
   assert.deepEqual(await engine.home(), { code: 0, data: { operatingList: [] } });
@@ -277,6 +277,9 @@ test('H5 detail fallback requires the search slug and checks subject identity', 
   assert.equal(detail.detail_path, searchItem.detailPath);
   assert.equal(detail.description, 'Test description');
   await assert.rejects(engine.getDetails('wrong-id', searchItem.detailPath), (error) => error.status === 502);
+  // A recent successful lookup makes an ID-only request work in this isolate.
+  assert.equal((await engine.getDetails(searchItem.subjectId)).title, 'Avatar');
+  engine.detailPaths.clear();
   await assert.rejects(engine.getDetails(searchItem.subjectId), (error) => error.status === 502 && /detail_path/.test(error.message));
 });
 

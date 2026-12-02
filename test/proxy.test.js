@@ -150,3 +150,34 @@ test('HEAD forwards its method and media receives the original MP4 MIME fallback
   assert.equal(response.headers.get('content-length'), '123');
   assert.equal(await response.text(), '');
 });
+
+test('signed stream URLs forward the correct playback referer and protect it from tampering', async (t) => {
+  let forwarded;
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    calls += 1;
+    forwarded = options.headers;
+    return new Response('video', { headers: { 'content-type': 'video/mp4' } });
+  });
+  const referer = 'https://movieboxonline.net/movies/avatar-abc?id=123';
+  const origin = 'https://movieboxonline.net';
+  const link = await buildProxyUrl(secretEnv, '/api/proxy/stream', 'https://cdn.example/video.mp4', { Referer: referer, Origin: origin });
+  assert.equal((await handleRequest(request(link), secretEnv)).status, 200);
+  assert.equal(forwarded.get('referer'), referer);
+  assert.equal(forwarded.get('origin'), origin);
+  assert.equal(calls, 1);
+
+  const tampered = new URL(link, 'https://site.example');
+  tampered.searchParams.set('ref', 'https://movieboxonline.net/movies/other');
+  assert.equal((await handleRequest(new Request(tampered), secretEnv)).status, 403);
+  const foreignOrigin = new URL(link, 'https://site.example');
+  foreignOrigin.searchParams.set('origin', 'https://evil.example');
+  assert.equal((await handleRequest(new Request(foreignOrigin), secretEnv)).status, 403);
+  assert.equal(calls, 1);
+
+  const unsigned = new URL('/api/proxy/stream?url=https%3A%2F%2Fcdn.example%2Fvideo.mp4', 'https://site.example');
+  unsigned.searchParams.set('ref', referer);
+  assert.equal((await handleRequest(new Request(unsigned), allowedEnv)).status, 403);
+  const untrusted = await buildProxyUrl(secretEnv, '/api/proxy/stream', 'https://cdn.example/video.mp4', { Referer: 'https://evil.example/' });
+  assert.equal(new URL(untrusted, 'https://site.example').searchParams.has('ref'), false);
+});

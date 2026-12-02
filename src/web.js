@@ -23,7 +23,7 @@ export function webClientToken(now = Date.now()) {
   return `${seconds},${md5Hex(seconds.split('').reverse().join(''))}`;
 }
 
-function tokenFromHeaders(headers) {
+export function tokenFromHeaders(headers) {
   const raw = headers.get('x-user');
   if (!raw) return null;
   try {
@@ -41,7 +41,7 @@ export function webOrigin(base) {
   return base === WEB_API_BASES[0] ? SITE_ORIGIN : base;
 }
 
-function hostHeaders(base, token = '') {
+function hostHeaders(base, token = '', refererPath = '/') {
   const origin = webOrigin(base);
   const headers = {
     'User-Agent': WEB_USER_AGENT,
@@ -51,7 +51,7 @@ function hostHeaders(base, token = '') {
     'X-Request-Lang': 'en',
     'X-Client-Token': webClientToken(),
     Origin: origin,
-    Referer: `${origin}/`,
+    Referer: `${origin}${refererPath}`,
     Authorization: token ? `Bearer ${token}` : '',
   };
   return headers;
@@ -100,7 +100,7 @@ export class WebMovieBoxClient {
   }
 
   /** Try the H5 API host and the website mirrors. */
-  async request(path, { method = 'GET', body = null, validate = null, authenticated = true } = {}) {
+  async request(path, { method = 'GET', body = null, validate = null, authenticated = true, refererPath = '/' } = {}) {
     // Detail and suggestions are public on some mirrors. Avoid requiring a
     // guest token for those endpoints, but obtain one if a mirror demands it.
     let token = authenticated ? await this.bootstrapToken() : null;
@@ -115,7 +115,7 @@ export class WebMovieBoxClient {
         try {
           const response = await fetchWithTimeout(`${base}${PREFIX}${path}`, {
             method,
-            headers: hostHeaders(base, token),
+            headers: hostHeaders(base, token, refererPath),
             body: body == null ? undefined : JSON.stringify(body),
             redirect: 'manual',
           }, TIMEOUT_MS);
@@ -181,11 +181,26 @@ export class WebMovieBoxClient {
     return response.data.items;
   }
 
-  async detail(detailPath) {
+  async detailData(detailPath) {
     const response = await this.request(`/detail?detailPath=${encodeURIComponent(detailPath)}`, {
       authenticated: false,
       validate: (data) => Boolean(data?.data?.subject && typeof data.data.subject === 'object'),
     });
-    return response.data.subject;
+    return response.data;
+  }
+
+  async detail(detailPath) {
+    return (await this.detailData(detailPath)).subject;
+  }
+
+  async captions(subjectId, streamId, detailPath, format = 'MP4') {
+    const params = new URLSearchParams({ format, id: streamId, subjectId, detailPath });
+    const response = await this.request(`/subject/caption?${params}`, {
+      authenticated: false,
+      refererPath: `/play/${encodeURIComponent(detailPath)}`,
+      validate: (value) => Array.isArray(value?.data) || Array.isArray(value?.data?.captions) || Array.isArray(value?.data?.extCaptions),
+    });
+    const data = response.data;
+    return Array.isArray(data) ? data : (data.captions ?? data.extCaptions);
   }
 }

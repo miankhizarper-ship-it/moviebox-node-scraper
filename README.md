@@ -1,8 +1,8 @@
 # MovieBox Scraper API
 
-MovieBox scraper and demo website for **Cloudflare Workers**, Cloudflare Pages Functions, and Node.js/Vercel. The existing search, detail, episode, stream, caption and browse APIs are shared across all three runtimes.
+A JavaScript port of the Python MovieBox scraper and dashboard for **Cloudflare Workers**, Cloudflare Pages Functions, and Node.js/Vercel. Search, detail, episodes, streams, captions, movies, TV series, and home routes are shared across all three runtimes. No Python runtime is required.
 
-> This project depends on third-party MovieBox endpoints. Availability, returned URLs, formats and authorization can change without notice. Only use or redistribute content you have the rights to access, and check your hosting provider's terms and usage limits.
+> This project depends on third-party MovieBox endpoints. Availability, returned URLs, formats and authorization can change without notice. Only use or redistribute content you have the rights to access, and check your hosting provider's terms and usage limits. The Python version's optional `curl_cffi` Chrome TLS impersonation is not available in Workers or standard Node `fetch`; upstreams may treat these runtimes differently.
 
 ## Requirements
 
@@ -85,19 +85,21 @@ GET /health
 GET /search?q=Avatar&page=1&per_page=20
 GET /search/suggest?q=Avatar
 GET /detail/8906247916759695608?detail_path=avatar-WLDIi21IUBa
-GET /episodes/6207982430134357800
-GET /api/stream/6207982430134357800?se=1&ep=1
-GET /api/stream/6207982430134357800/captions?se=1&ep=1
+GET /episodes/6207982430134357800?detail_path=breaking-bad-ej6Bp0MCAo7
+GET /api/stream/6207982430134357800?se=1&ep=1&detail_path=breaking-bad-ej6Bp0MCAo7
+GET /api/stream/6207982430134357800/captions?se=1&ep=1&detail_path=breaking-bad-ej6Bp0MCAo7
 GET /movies?page=1
 GET /tv-series?page=1
 GET /home
 ```
 
-The original JSON fields and route shapes are retained. Search first tries the mobile service (including alternate mobile hosts); if it cannot be reached, it tries the separate H5 web API. Suggestions, browse, and home also try H5 mirrors. A failed mobile-token bootstrap is briefly backed off per Worker isolate to reduce repeated attempts.
+The original JSON fields and route shapes are retained, including null fields when metadata is absent. IDs are strings; upstream JSON integers too large for JavaScript to represent safely are preserved as strings. Search first tries the mobile service and then the separate H5 web API. If both fail, page 1 has a limited, best-effort fallback to matching subjects in the public website's server-rendered Nuxt data. This fallback can return fewer results, does **not** implement later pages, and returns 502 rather than pretending an unrecognized page is an empty result. Suggestions, browse, and home also try H5 mirrors. A failed mobile-token bootstrap is briefly backed off per isolate.
 
-To enable H5 detail fallback and improve playback resolution when the mobile service is unavailable, pass the search result's `detail_path` as the optional `detail_path` query parameter to `/detail/:id` and `/api/stream/:id`. The demo does this automatically. ID-only requests remain valid, but details may be unavailable if the mobile API fails and no slug was supplied. The H5 path uses a separate guest token and does not guarantee that streams exist.
+For H5 fallback when the mobile API is unavailable, pass the `detail_path` from a search result to `/detail/:id`, `/episodes/:id`, `/api/stream/:id`, and `/api/stream/:id/captions`. ID-only requests remain valid; a recent ID-to-slug lookup may be remembered briefly in the same process/isolate, but Cloudflare can send the next request to a different isolate, so explicitly passing the slug is more reliable. H5 detail/season responses are checked against the requested subject ID. The demo passes the slug and offers season/episode controls for series. When the H5 season list reports gaps (`allEp`, e.g. `1,2,4,5,6,7`), each season also includes `available_episodes`; `episode_count` is unchanged for existing clients and the demo warns before trying an episode that is not listed.
 
-Each stream/caption also includes a relative `proxy_url`; use this value rather than constructing a proxy URL yourself. When `PROXY_SECRET` is set, that URL contains an HMAC signature and a six-hour expiry. Re-fetch the stream/caption endpoint after it expires. Upstream URLs may expire sooner. Browsers may require an additional DASH/HLS player for non-MP4 formats.
+Streams can include an `id` when the upstream supplies one. Pass it as `stream_id` to the captions endpoint to avoid another playback lookup; optionally pass `format=MP4`, `DASH`, or `HLS` (default `MP4`). Captions fall back from the two mobile endpoints to the H5 caption endpoint. A confirmed empty result returns an empty list; an upstream outage returns 502 instead of a misleading empty list. The H5 path and website fallback are best effort and do not guarantee that a stream or subtitle exists.
+
+Each stream/caption also includes a relative `proxy_url`; use this value rather than constructing a proxy URL yourself. When `PROXY_SECRET` is set, that URL contains an HMAC signature and a six-hour expiry. Stream URLs also carry integrity-protected, site-restricted playback Referer/Origin values when available. Re-fetch the stream/caption endpoint after it expires; upstream URLs may expire sooner. The demo plays MP4 when the browser supports it. DASH/HLS manifests can be listed, but the proxy does not rewrite manifest segments or forward signed DASH cookies; such sources may require a compatible external player and additional upstream authorization.
 
 ## Proxy and operational security
 

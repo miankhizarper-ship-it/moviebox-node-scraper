@@ -84,7 +84,7 @@ test('demo passes the search detail_path to detail and stream requests', async (
     if (url.startsWith('/search?')) return json({ results: [{ subject_id: '123', title: 'Avatar', detail_path: 'avatar-abc' }] });
     if (url === '/detail/123?detail_path=avatar-abc') return json({ title: 'Avatar' });
     if (url === '/api/stream/123?detail_path=avatar-abc') return json({ streams: [] });
-    if (url === '/api/stream/123/captions') return json({ captions: [] });
+    if (url === '/api/stream/123/captions?detail_path=avatar-abc') return json({ captions: [] });
     throw new Error(`Unexpected URL ${url}`);
   });
   try {
@@ -106,5 +106,91 @@ test('demo distinguishes missing API routes from an unavailable upstream', async
     } finally {
       dom.window.close();
     }
+  }
+});
+
+test('series controls load the selected season and pass its stream ID to captions', async () => {
+  const calls = [];
+  const slug = 'breaking-bad-abc';
+  const dom = createPage(async (url) => {
+    calls.push(url);
+    if (url.startsWith('/search?')) return json({ results: [{ subject_id: '123', title: 'Breaking Bad', type: 'Series', subject_type: 2, detail_path: slug }] });
+    if (url === `/detail/123?detail_path=${slug}`) return json({ title: 'Breaking Bad', type: 'Series' });
+    if (url === `/episodes/123?detail_path=${slug}`) return json({ seasons: [{ season: 1, episode_count: 7 }, { season: 2, episode_count: 13 }] });
+    if (url.startsWith(`/api/stream/123?detail_path=${slug}`)) {
+      const params = new URL(url, 'https://site.example').searchParams;
+      const id = `s${params.get('se')}e${params.get('ep')}`;
+      return json({ streams: [{ id, url: `https://cdn.example/${id}.mp4`, format: 'MP4', proxy_url: `/api/proxy/stream?url=${id}` }] });
+    }
+    if (url.startsWith(`/api/stream/123/captions?detail_path=${slug}`)) return json({ captions: [] });
+    throw new Error(`Unexpected URL ${url}`);
+  });
+  try {
+    const { document, Event } = dom.window;
+    await waitFor(() => calls.some((url) => url.includes('stream_id=s1e1')));
+    assert.equal(document.querySelector('#episodeForm').hidden, false);
+    assert.equal(document.querySelector('#episodeInput').max, '7');
+    document.querySelector('#seasonInput').value = '2';
+    document.querySelector('#seasonInput').dispatchEvent(new Event('change'));
+    document.querySelector('#episodeInput').value = '3';
+    document.querySelector('#episodeForm').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await waitFor(() => calls.some((url) => url.includes('stream_id=s2e3')));
+    assert.ok(calls.includes(`/api/stream/123?detail_path=${slug}&se=2&ep=3`));
+    assert.ok(calls.includes(`/api/stream/123/captions?detail_path=${slug}&se=2&ep=3&stream_id=s2e3`));
+    assert.equal(document.querySelector('#videoPlayer').getAttribute('src'), '/api/proxy/stream?url=s2e3');
+    assert.equal(document.querySelector('#episodeInput').max, '13');
+  } finally {
+    dom.window.close();
+  }
+});
+
+test('a detail failure does not hide a working stream, and manifests are not played as MP4', async () => {
+  const dom = createPage(async (url) => {
+    if (url.startsWith('/search?')) return json({ results: [{ subject_id: '123', title: 'Fallback title', type: 'Movie' }] });
+    if (url === '/detail/123') return new Response('unavailable', { status: 502 });
+    if (url === '/api/stream/123') return json({ streams: [
+      { format: 'DASH', quality: 'Adaptive', url: 'https://cdn.example/video.mpd' },
+      { format: 'MP4', quality: '720p', url: 'https://cdn.example/video.mp4', proxy_url: '/api/proxy/stream?url=mp4' },
+    ] });
+    if (url === '/api/stream/123/captions') return json({ captions: [] });
+    throw new Error(`Unexpected URL ${url}`);
+  });
+  try {
+    const { document } = dom.window;
+    await waitFor(() => document.querySelectorAll('.stream-item').length === 2);
+    assert.equal(document.querySelector('#movieTitle').textContent, 'Fallback title');
+    assert.equal(document.querySelector('#videoPlayer').getAttribute('src'), '/api/proxy/stream?url=mp4');
+    assert.equal(document.querySelector('.stream-item button').disabled, true);
+    assert.equal(document.querySelector('.stream-item strong').textContent, 'Adaptive');
+    document.querySelector('#videoPlayer').dispatchEvent(new dom.window.Event('error'));
+    assert.match(document.querySelector('#metaSmall').textContent, /proxy configuration/);
+  } finally {
+    dom.window.close();
+  }
+});
+
+test('sparse H5 episode availability is shown instead of implying every episode exists', async () => {
+  const slug = 'breaking-bad-abc';
+  const dom = createPage(async (url) => {
+    if (url.startsWith('/search?')) return json({ results: [{ subject_id: '123', title: 'Breaking Bad', type: 'Series', subject_type: 2, detail_path: slug }] });
+    if (url === `/detail/123?detail_path=${slug}`) return json({ title: 'Breaking Bad', type: 'Series' });
+    if (url === `/episodes/123?detail_path=${slug}`) {
+      return json({ seasons: [{ season: 1, episode_count: 7, available_episodes: [1, 2, 4, 5, 6, 7] }] });
+    }
+    if (url.startsWith(`/api/stream/123?detail_path=${slug}`)) {
+      return json({ streams: [{ id: 's1e1', url: 'https://cdn.example/s1e1.mp4', format: 'MP4', proxy_url: '/api/proxy/stream?url=s1e1' }] });
+    }
+    if (url.startsWith(`/api/stream/123/captions?detail_path=${slug}`)) return json({ captions: [] });
+    throw new Error(`Unexpected URL ${url}`);
+  });
+  try {
+    const { document, Event } = dom.window;
+    await waitFor(() => /Available episodes/.test(document.querySelector('#episodeStatus').textContent));
+    assert.match(document.querySelector('#episodeStatus').textContent, /1, 2, 4, 5, 6, 7/);
+    document.querySelector('#episodeInput').value = '3';
+    document.querySelector('#episodeInput').dispatchEvent(new Event('input'));
+    assert.match(document.querySelector('#episodeStatus').textContent, /Episode 3 is not listed/);
+  } finally {
+    dom.window.close();
   }
 });

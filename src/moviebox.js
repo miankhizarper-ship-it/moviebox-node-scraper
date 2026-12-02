@@ -19,7 +19,8 @@ import {
 } from './constants.js';
 import { base64ToBytes, base64ToUtf8, bytesToBase64, hmacMd5Bytes, md5Hex, randomHex, toBytes } from './crypto.js';
 import { HttpError, fetchWithTimeout, readJsonResponse } from './http.js';
-import { WebMovieBoxClient, webClientToken, webOrigin } from './web.js';
+import { searchWebPages } from './ssr.js';
+import { WebMovieBoxClient, tokenFromHeaders, webClientToken, webOrigin } from './web.js';
 
 // --- Request signing ---------------------------------------------------------
 
@@ -64,10 +65,14 @@ export function buildCanonicalString(method, accept, contentType, url, body, tim
     const pairs = [];
     for (const part of parsed.search.slice(1).split('&')) {
       if (!part) continue;
-      const [key, rawValue = ''] = part.split('=');
+      const equals = part.indexOf('=');
+      const key = equals < 0 ? part : part.slice(0, equals);
+      const rawValue = equals < 0 ? '' : part.slice(equals + 1);
       pairs.push([key, rawValue]);
     }
-    pairs.sort(([a], [b]) => a.localeCompare(b));
+    // Python sorts raw keys by code point, stably. localeCompare() is locale
+    // dependent and can order uppercase keys differently, invalidating the MAC.
+    pairs.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
     canonicalUrl = `${pathName}?${pairs.map(([k, v]) => `${k}=${v}`).join('&')}`;
   }
 
@@ -146,6 +151,13 @@ export function extractPolicyResource(signCookie) {
   return null;
 }
 
+class EmptyStreamsError extends Error {
+  constructor() {
+    super('Upstream returned no playable streams');
+    this.name = 'EmptyStreamsError';
+  }
+}
+
 const QUALITY_STEPS = [2160, 1440, 1080, 720, 480, 360, 240];
 
 function qualityFromResolution(resolution) {
@@ -161,6 +173,25 @@ function toMegabytes(size) {
   return sizeBytes ? Number((sizeBytes / (1024 * 1024)).toFixed(1)) : 0;
 }
 
+function isDirectMp4(stream) {
+  return String(stream?.format || '').toUpperCase() === 'MP4' || /\.mp4(?:[?#]|$)/i.test(stream?.url || '');
+}
+
+/**
+ * H5 seasons carry `allEp` as a comma separated list. An empty value means the
+ * upstream did not report gaps, not that the season has no episodes.
+ */
+export function parseAvailableEpisodes(allEp) {
+  if (typeof allEp !== 'string' || !allEp.trim()) return [];
+  const episodes = new Set();
+  for (const part of allEp.split(',')) {
+    if (!/^\s*\d{1,4}\s*$/.test(part)) continue;
+    const value = Number(part);
+    if (value > 0) episodes.add(value);
+  }
+  return [...episodes].sort((a, b) => a - b);
+}
+
 // --- Engine ------------------------------------------------------------------
 
 export class MovieBoxEngine {
@@ -172,6 +203,29 @@ export class MovieBoxEngine {
     this.nativeBase = NATIVE_API_BASE;
     this.nativeBootstrapRetryAt = 0;
     this.web = new WebMovieBoxClient();
+    // Best-effort optimization for old ID-only clients. Workers may handle
+    // later requests in another isolate, so explicit detail_path still wins.
+    this.detailPaths = new Map();
+  }
+
+  rememberDetailPath(subjectId, detailPath) {
+    const id = String(subjectId ?? '');
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id) || typeof detailPath !== 'string' || !detailPath ||
+        detailPath.length > 200 || /[\u0000-\u001f\u007f\s]/.test(detailPath)) return;
+    this.detailPaths.delete(id);
+    this.detailPaths.set(id, { value: detailPath, expiresAt: Date.now() + 30 * 60_000 });
+    if (this.detailPaths.size > 500) this.detailPaths.delete(this.detailPaths.keys().next().value);
+  }
+
+  knownDetailPath(subjectId) {
+    const id = String(subjectId ?? '');
+    const entry = this.detailPaths.get(id);
+    if (!entry) return null;
+    if (entry.expiresAt <= Date.now()) {
+      this.detailPaths.delete(id);
+      return null;
+    }
+    return entry.value;
   }
 
   getDeviceId() {
@@ -287,6 +341,10 @@ export class MovieBoxEngine {
         if (!data || typeof data !== 'object' || Array.isArray(data) || (data.code != null && Number(data.code) !== 0)) {
           throw new HttpError(502, 'Invalid MovieBox mobile API response');
         }
+        // Successful responses may rotate the guest token. Never let a late
+        // response replace a newer token from another concurrent request.
+        const rotated = tokenFromHeaders(response.headers);
+        if (rotated && useToken && this.bearerToken === requestToken && !signal?.aborted) this.bearerToken = rotated;
         return { data, base };
       } catch (error) {
         if (!signal?.aborted) errors.push({ host: new URL(fullUrl).hostname, status: error.status });
@@ -342,28 +400,36 @@ export class MovieBoxEngine {
       try {
         rawItems = await this.web.search(query, page, perPage);
       } catch {
-        throw new HttpError(502, 'MovieBox search is unavailable from this deployment. Please try again later.');
+        console.warn('[moviebox] web search unavailable; trying the public search page');
+        try {
+          rawItems = await searchWebPages(query, page, perPage);
+        } catch {
+          throw new HttpError(502, 'MovieBox search is unavailable from this deployment. Please try again later.');
+        }
       }
     }
 
     return rawItems.filter((item) => item && typeof item === 'object').map((item) => {
-      const sub = item.subject || item;
-      return {
+      const sub = item.subject && typeof item.subject === 'object' ? item.subject : item;
+      const result = {
         subject_id: String(sub.subjectId ?? ''),
-        title: sub.title,
+        title: sub.title ?? null,
         type: Number(sub.subjectType) === 1 ? 'Movie' : 'Series',
-        subject_type: sub.subjectType,
-        release_date: sub.releaseDate,
-        imdb_rating: sub.imdbRatingValue,
-        genre: sub.genre,
-        cover: sub.cover && typeof sub.cover === 'object' ? sub.cover.url : null,
-        detail_path: sub.detailPath,
-        language: sub.language,
+        subject_type: sub.subjectType ?? null,
+        release_date: sub.releaseDate ?? null,
+        imdb_rating: sub.imdbRatingValue ?? null,
+        genre: sub.genre ?? null,
+        cover: sub.cover && typeof sub.cover === 'object' ? (sub.cover.url ?? null) : null,
+        detail_path: sub.detailPath ?? null,
+        language: sub.language ?? null,
       };
+      this.rememberDetailPath(result.subject_id, result.detail_path);
+      return result;
     });
   }
 
   async getDetails(subjectId, requestedDetailPath = null) {
+    const fallbackPath = requestedDetailPath || this.knownDetailPath(subjectId);
     let data;
     try {
       const response = await this.apiRequest(
@@ -371,13 +437,15 @@ export class MovieBoxEngine {
         `/wefeed-mobile-bff/subject-api/get?subjectId=${encodeURIComponent(subjectId)}`,
       );
       data = response?.data;
-      if (!data || typeof data !== 'object' || !data.subjectId) throw new HttpError(502, 'Invalid mobile detail response');
+      if (!data || typeof data !== 'object' || String(data.subjectId ?? '') !== String(subjectId)) {
+        throw new HttpError(502, 'Invalid mobile detail response');
+      }
     } catch {
-      if (!requestedDetailPath) {
+      if (!fallbackPath) {
         throw new HttpError(502, 'MovieBox details are unavailable. Retry with detail_path from search results.');
       }
       try {
-        data = await this.web.detail(requestedDetailPath);
+        data = await this.web.detail(fallbackPath);
         if (String(data.subjectId ?? '') !== String(subjectId)) {
           throw new HttpError(502, 'MovieBox detail does not match subject_id');
         }
@@ -385,41 +453,66 @@ export class MovieBoxEngine {
         throw new HttpError(502, 'MovieBox details are unavailable from this deployment.');
       }
     }
-    const detailUrl = data.detailUrl || '';
-    const detailPath = data.detailPath || (detailUrl.includes('/') ? detailUrl.split('/').pop() : detailUrl) || requestedDetailPath;
+    const detailUrl = typeof data.detailUrl === 'string' ? data.detailUrl : '';
+    const detailPath = data.detailPath || (detailUrl.includes('/') ? detailUrl.split('/').pop() : detailUrl) || fallbackPath || null;
+    this.rememberDetailPath(subjectId, detailPath);
 
     return {
       subject_id: String(data.subjectId ?? ''),
-      title: data.title,
-      subject_type: data.subjectType,
+      title: data.title ?? null,
+      subject_type: data.subjectType ?? null,
       type: Number(data.subjectType) === 1 ? 'Movie' : 'Series',
-      description: data.description,
-      release_date: data.releaseDate,
-      duration: data.duration,
-      imdb_rating: data.imdbRatingValue,
-      genre: data.genre,
-      country: data.countryName,
-      language: data.language,
-      cover: data.cover && typeof data.cover === 'object' ? data.cover.url : null,
+      description: data.description ?? null,
+      release_date: data.releaseDate ?? null,
+      duration: data.duration ?? null,
+      imdb_rating: data.imdbRatingValue ?? null,
+      genre: data.genre ?? null,
+      country: data.countryName ?? null,
+      language: data.language ?? null,
+      cover: data.cover && typeof data.cover === 'object' ? (data.cover.url ?? null) : null,
       detail_path: detailPath,
-      dubs: (data.dubs || []).filter(Boolean).map((dub) => ({
-        subject_id: String(dub.subjectId ?? ''),
-        lang_name: dub.lanName,
-        language: dub.language,
-      })),
+      dubs: (Array.isArray(data.dubs) ? data.dubs : []).filter((dub) => dub && typeof dub === 'object').map((dub) => {
+        this.rememberDetailPath(dub.subjectId, dub.detailPath);
+        return {
+          subject_id: String(dub.subjectId ?? ''),
+          lang_name: dub.lanName ?? null,
+          language: dub.language ?? dub.lanCode ?? null,
+        };
+      }),
     };
   }
 
-  async getEpisodes(subjectId) {
-    const res = await this.apiRequest(
-      'GET',
-      `/wefeed-mobile-bff/subject-api/season-info?subjectId=${encodeURIComponent(subjectId)}`,
-    );
-    const seasons = res?.data?.seasons || [];
-    return seasons.map((season) => ({
+  async getEpisodes(subjectId, requestedDetailPath = null) {
+    let seasons;
+    try {
+      const res = await this.apiRequest(
+        'GET',
+        `/wefeed-mobile-bff/subject-api/season-info?subjectId=${encodeURIComponent(subjectId)}`,
+      );
+      seasons = res?.data?.seasons;
+      if (!Array.isArray(seasons)) throw new HttpError(502, 'Invalid mobile season response');
+    } catch {
+      const detailPath = requestedDetailPath || this.knownDetailPath(subjectId);
+      if (!detailPath) throw new HttpError(502, 'MovieBox episodes are unavailable. Retry with detail_path from search results.');
+      try {
+        const detail = await this.web.detailData(detailPath);
+        if (String(detail.subject?.subjectId ?? '') !== String(subjectId) || !Array.isArray(detail.resource?.seasons)) {
+          throw new HttpError(502, 'Invalid web season response');
+        }
+        seasons = detail.resource.seasons;
+        this.rememberDetailPath(subjectId, detailPath);
+      } catch {
+        throw new HttpError(502, 'MovieBox episodes are unavailable from this deployment.');
+      }
+    }
+    return seasons.filter((season) => season && typeof season === 'object').map((season) => ({
       season: season.se ?? 1,
       episode_count: season.maxEp ?? 1,
-      resolutions: season.resolutions || [],
+      resolutions: Array.isArray(season.resolutions) ? season.resolutions : [],
+      // H5 details list the episodes that actually exist, which can have gaps
+      // (for example "1,2,4,5,6,7"). episode_count stays unchanged for clients
+      // that already rely on it.
+      ...(parseAvailableEpisodes(season.allEp).length ? { available_episodes: parseAvailableEpisodes(season.allEp) } : {}),
     }));
   }
 
@@ -427,10 +520,10 @@ export class MovieBoxEngine {
    * Ask one web mirror for playable streams.
    * Resolves with { streams, seen } or rejects when the mirror has none.
    */
-  async fetchWebStreams(domain, { subjectId, season, episode, detailPath, token, signal }) {
+  async fetchWebStreams(domain, { subjectId, season, episode, detailPath, token, signal, mode = 'play' }) {
     const seen = new Set();
     const playUrl =
-      `${domain}/wefeed-h5api-bff/subject/play` +
+      `${domain}/wefeed-h5api-bff/subject/${mode === 'download' ? 'download' : 'play'}` +
       `?subjectId=${encodeURIComponent(subjectId)}&se=${season}&ep=${episode}` +
       `&detailPath=${encodeURIComponent(detailPath)}` +
       '&streamSignType=1&supportCodecs%5Bhevc%5D=1&supportCodecs%5Bh264%5D=1';
@@ -454,9 +547,10 @@ export class MovieBoxEngine {
           'x-source': 'moviebox',
           'x-client-token': webClientToken(),
           Origin: origin,
-          Authorization: `Bearer ${token}`,
+          Authorization: token ? `Bearer ${token}` : '',
         },
         signal,
+        redirect: 'manual',
       },
       TIMEOUTS.streamProbe,
     );
@@ -467,72 +561,79 @@ export class MovieBoxEngine {
     }
 
     const data = await readJsonResponse(response, { timeoutMs: TIMEOUTS.streamProbe });
-    const rawStreams = data?.data?.streams || [];
-    const dashItems = data?.data?.dash || [];
+    const payload = data?.data;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload) || (data.code != null && Number(data.code) !== 0)) {
+      throw new HttpError(502, 'Invalid web playback response');
+    }
+    const rawStreams = mode === 'download' ? payload.downloads : payload.streams;
+    const dashItems = mode === 'download' ? [] : payload.dash;
+    const hlsItems = mode === 'download' ? [] : payload.hls;
+    const hasCollections = mode === 'download'
+      ? Array.isArray(rawStreams)
+      : [rawStreams, dashItems, hlsItems].some(Array.isArray);
+    if (!hasCollections && payload.hasResource !== false) {
+      throw new HttpError(502, 'Invalid web playback response');
+    }
     const streams = [];
+    const headers = { 'User-Agent': 'Mozilla/5.0', Referer: referer, Origin: origin };
 
-    for (const st of rawStreams) {
+    for (const st of Array.isArray(rawStreams) ? rawStreams : []) {
+      if (!st || typeof st !== 'object' || st.vipLocked) continue;
       const url = st.url;
-      if (!url || seen.has(url)) continue;
+      if (typeof url !== 'string' || !url || seen.has(url)) continue;
       seen.add(url);
 
-      const resStr = String(st.resolutions || 'unknown');
+      const resStr = String(st.resolutions ?? st.resolution ?? 'unknown');
       const qualityValue = qualityFromResolution(resStr);
-
+      const id = st.id ?? st.videoId;
       streams.push({
-        source: `Web CDN (${domain})`,
+        ...(id != null && String(id) !== '' ? { id: String(id) } : {}),
+        source: `${mode === 'download' ? 'Web download' : 'Web CDN'} (${domain})`,
         format: st.format || 'MP4',
         quality: qualityValue ? `${qualityValue}p` : resStr,
         quality_value: qualityValue,
         resolution_tag: resStr,
         url,
         size_mb: toMegabytes(st.size),
-        codec: st.codecName,
-        duration_sec: st.duration,
-        headers: {
-          'User-Agent': 'Mozilla/5.0',
-          Referer: referer,
-          Origin: origin,
-        },
+        codec: st.codecName ?? null,
+        duration_sec: st.duration ?? null,
+        headers,
       });
     }
 
-    for (const d of dashItems) {
-      const url = d.url;
-      const cookie = d.signCookie;
-      const extractedMpd = cookie ? extractPolicyResource(cookie) : null;
-      const finalUrl = extractedMpd || url;
-      if (!finalUrl || seen.has(finalUrl)) continue;
-      seen.add(finalUrl);
-
-      const resTag = String(d.resolutions || 'adaptive');
-      streams.push({
-        source: `Web DASH (${domain})`,
-        format: 'DASH',
-        quality: resTag.includes('1080') ? '1080p (Adaptive)' : 'Adaptive',
-        quality_value: resTag.includes('1080') ? 1080 : 999,
-        resolution_tag: resTag,
-        url: finalUrl,
-        size_mb: 0,
-        codec: 'hevc/h264',
-        duration_sec: null,
-        cookie,
-        headers: {
-          'User-Agent': 'Mozilla/5.0',
-          Referer: referer,
-          Origin: origin,
-        },
-      });
+    for (const [format, items] of [['DASH', dashItems], ['HLS', hlsItems]]) {
+      for (const item of Array.isArray(items) ? items : []) {
+        if (!item || typeof item !== 'object' || item.vipLocked) continue;
+        const cookie = item.signCookie;
+        const extractedMpd = format === 'DASH' && cookie ? extractPolicyResource(cookie) : null;
+        const finalUrl = extractedMpd || item.url;
+        if (typeof finalUrl !== 'string' || !finalUrl || seen.has(finalUrl)) continue;
+        seen.add(finalUrl);
+        const resTag = String(item.resolutions ?? item.resolution ?? 'adaptive');
+        const id = item.id ?? item.videoId;
+        streams.push({
+          ...(id != null && String(id) !== '' ? { id: String(id) } : {}),
+          source: `Web ${format} (${domain})`,
+          format,
+          quality: resTag.includes('1080') ? '1080p (Adaptive)' : 'Adaptive',
+          quality_value: resTag.includes('1080') ? 1080 : 999,
+          resolution_tag: resTag,
+          url: finalUrl,
+          size_mb: 0,
+          codec: 'hevc/h264',
+          duration_sec: null,
+          ...(cookie ? { cookie } : {}),
+          headers,
+        });
+      }
     }
 
-    if (!streams.length) {
-      throw new Error(`${domain} returned no streams`);
-    }
+    if (!streams.length) throw new EmptyStreamsError();
     return { streams, seen };
   }
 
   async getStreams(subjectId, season = 0, episode = 0, detailPath = null) {
-    let resolvedDetailPath = detailPath;
+    let resolvedDetailPath = detailPath || this.knownDetailPath(subjectId);
     if (!resolvedDetailPath) {
       try {
         const details = await this.getDetails(subjectId);
@@ -558,38 +659,65 @@ export class MovieBoxEngine {
     }
     const streams = [];
     const seen = new Set();
+    let validEmpty = false;
 
-    // Keep the old mobile-token behavior as a fallback, but prefer the H5
-    // token when one was minted by web search. They are distinct credentials.
-    const probeWeb = async (token) => {
-      const controllers = WEB_DOMAINS.map(() => new AbortController());
-      const attempts = WEB_DOMAINS.map((domain, index) =>
+    // Probe mirrors in parallel but do not confuse an outage with a valid
+    // response containing no streams. The site-only download endpoint is a
+    // last resort and VIP-locked entries are never presented as playable.
+    const probeWeb = async (token, mode = 'play') => {
+      const domains = mode === 'download'
+        ? WEB_DOMAINS.filter((domain) => domain !== 'https://h5-api.aoneroom.com')
+        : WEB_DOMAINS;
+      const controllers = domains.map(() => new AbortController());
+      const attempts = domains.map((domain, index) =>
         this.fetchWebStreams(domain, {
           subjectId,
           season,
           episode,
           detailPath: resolvedDetailPath,
           token,
+          mode,
           signal: controllers[index].signal,
         }),
       );
       try {
-        return { winner: await Promise.any(attempts), authFailure: false };
+        let winner = await Promise.any(attempts);
+        if (!winner.streams.some(isDirectMp4)) {
+          // A manifest-only mirror can answer first. Give the other probes a
+          // brief chance to return an MP4 that the demo can actually play.
+          let timer;
+          try {
+            const mp4 = Promise.any(attempts.map((attempt) => attempt.then((result) => {
+              if (result.streams.some(isDirectMp4)) return result;
+              throw new Error('Mirror returned adaptive streams only');
+            }))).catch(() => null);
+            const deadline = new Promise((resolve) => { timer = setTimeout(() => resolve(null), 1_000); });
+            winner = (await Promise.race([mp4, deadline])) || winner;
+          } finally {
+            clearTimeout(timer);
+          }
+        }
+        return { winner, authFailure: false, validEmpty: false };
       } catch (error) {
-        const authFailure = error?.errors?.some((cause) => [401, 403, 441].includes(cause?.status)) || false;
-        return { winner: null, authFailure };
+        const causes = error?.errors || [];
+        return {
+          winner: null,
+          authFailure: causes.some((cause) => [401, 403, 441].includes(cause?.status)),
+          validEmpty: causes.some((cause) => cause instanceof EmptyStreamsError),
+        };
       } finally {
         controllers.forEach((controller) => controller.abort());
       }
     };
 
     let probe = await probeWeb(webToken || mobileToken);
+    validEmpty ||= probe.validEmpty;
     if (!probe.winner && (!webToken || probe.authFailure)) {
       try {
-        // If a mobile token did not work, try a web guest token. If a cached
-        // web token was rejected, refresh it once before retrying the mirrors.
+        // Mobile and H5 tokens are separate. Refresh a rejected H5 token once.
         webToken = await this.web.bootstrapToken(Boolean(webToken));
         probe = await probeWeb(webToken);
+        validEmpty ||= probe.validEmpty;
       } catch {
         // Native playback may still provide streams below.
       }
@@ -600,98 +728,145 @@ export class MovieBoxEngine {
     }
 
     try {
-      const nativeUrl = `/wefeed-mobile-bff/subject-api/play-info?subjectId=${encodeURIComponent(subjectId)}&se=${season}&ep=${episode}`;
-      const nativeData = mobileToken ? await this.apiRequest('GET', nativeUrl).then((body) => body?.data || {}) : {};
-      for (const st of nativeData.streams || []) {
-        const rawUrl = st.url;
-        if (!rawUrl || rawUrl.includes('b164fbfb4347792950bdfbfb563d39d9')) continue;
-
-        const cookie = st.signCookie;
-        const policyUrl = cookie ? extractPolicyResource(cookie) : null;
-        const finalUrl = policyUrl || rawUrl;
-        if (seen.has(finalUrl)) continue;
-        seen.add(finalUrl);
-
-        const resStr = String(st.resolutions || '');
-        const qualityValue = qualityFromResolution(resStr);
-
-        streams.push({
-          source: 'Mobile Native CDN',
-          format: policyUrl || finalUrl.includes('.mpd') ? 'DASH' : st.format || 'MP4',
-          quality: qualityValue ? `${qualityValue}p` : resStr || 'Default',
-          quality_value: qualityValue,
-          resolution_tag: resStr,
-          url: finalUrl,
-          size_mb: toMegabytes(st.size),
-          codec: st.codecName,
-          duration_sec: st.duration,
-          headers: {
-            'User-Agent': MODERN_USER_AGENT,
-            Referer: 'https://api3.aoneroom.com/',
-          },
-        });
+      if (mobileToken) {
+        const nativeUrl = `/wefeed-mobile-bff/subject-api/play-info?subjectId=${encodeURIComponent(subjectId)}&se=${season}&ep=${episode}`;
+        const nativeData = (await this.apiRequest('GET', nativeUrl))?.data;
+        if (!Array.isArray(nativeData?.streams)) throw new HttpError(502, 'Invalid mobile playback response');
+        validEmpty = true; // a valid, empty native response is not an outage
+        for (const st of nativeData.streams) {
+          if (!st || typeof st !== 'object' || st.vipLocked) continue;
+          const rawUrl = st.url;
+          if (typeof rawUrl !== 'string' || !rawUrl || rawUrl.includes('b164fbfb4347792950bdfbfb563d39d9')) continue;
+          const cookie = st.signCookie;
+          const policyUrl = cookie ? extractPolicyResource(cookie) : null;
+          const finalUrl = policyUrl || rawUrl;
+          if (seen.has(finalUrl)) continue;
+          seen.add(finalUrl);
+          const resStr = String(st.resolutions ?? '');
+          const qualityValue = qualityFromResolution(resStr);
+          const id = st.id ?? st.videoId;
+          streams.push({
+            ...(id != null && String(id) !== '' ? { id: String(id) } : {}),
+            source: 'Mobile Native CDN',
+            format: policyUrl || finalUrl.includes('.mpd') ? 'DASH' : st.format || 'MP4',
+            quality: qualityValue ? `${qualityValue}p` : resStr || 'Default',
+            quality_value: qualityValue,
+            resolution_tag: resStr,
+            url: finalUrl,
+            size_mb: toMegabytes(st.size),
+            codec: st.codecName ?? null,
+            duration_sec: st.duration ?? null,
+            ...(cookie ? { cookie } : {}),
+            headers: { 'User-Agent': MODERN_USER_AGENT, Referer: 'https://api3.aoneroom.com/' },
+          });
+        }
       }
     } catch {
-      // ignore
+      // The web sources may already have succeeded.
     }
 
+    if (!streams.length && resolvedDetailPath) {
+      const download = await probeWeb(webToken || mobileToken, 'download');
+      validEmpty ||= download.validEmpty;
+      if (download.winner) {
+        streams.push(...download.winner.streams);
+        download.winner.seen.forEach((url) => seen.add(url));
+      }
+    }
+
+    if (!streams.length && !validEmpty) {
+      throw new HttpError(502, 'MovieBox playback is unavailable from this deployment.');
+    }
     streams.sort((a, b) => (b.quality_value || 0) - (a.quality_value || 0));
     return streams;
   }
 
-  async getSubtitles(subjectId, streamId = null, season = 0, episode = 0) {
+  async getSubtitles(subjectId, streamId = null, season = 0, episode = 0, requestedDetailPath = null, format = 'MP4') {
     let resolvedStreamId = streamId;
-    if (!resolvedStreamId) {
-      try {
-        const nativeUrl = `/wefeed-mobile-bff/subject-api/play-info?subjectId=${encodeURIComponent(subjectId)}&se=${season}&ep=${episode}`;
-        const rawStreams = await this.apiRequest('GET', nativeUrl).then((body) => body?.data?.streams || []);
-        if (rawStreams[0]?.id) resolvedStreamId = String(rawStreams[0].id);
-      } catch {
-        // ignore
-      }
-    }
-
+    let resolvedFormat = format;
+    const detailPath = requestedDetailPath || this.knownDetailPath(subjectId);
     const subs = [];
     const seen = new Set();
+    let anyCaptionResponse = false;
 
     const addSub = (item) => {
       const url = item?.url;
-      if (!url || seen.has(url)) return;
+      if (typeof url !== 'string' || !url || seen.has(url)) return;
       seen.add(url);
       subs.push({
-        id: String(item.id || ''),
+        id: String(item.id ?? ''),
         language: item.lanName || item.language || 'English',
         code: item.lan || '',
         url,
-        size: item.size,
+        size: item.size ?? null,
       });
     };
+    const captionItems = (data) => {
+      if (Array.isArray(data)) return data;
+      if (Array.isArray(data?.extCaptions)) return data.extCaptions;
+      if (Array.isArray(data?.captions)) return data.captions;
+      if (data && typeof data === 'object' && !Object.keys(data).length) return [];
+      throw new HttpError(502, 'Invalid caption response');
+    };
+
+    if (!resolvedStreamId) {
+      try {
+        const nativeUrl = `/wefeed-mobile-bff/subject-api/play-info?subjectId=${encodeURIComponent(subjectId)}&se=${season}&ep=${episode}`;
+        const rawStreams = (await this.apiRequest('GET', nativeUrl))?.data?.streams;
+        if (Array.isArray(rawStreams)) {
+          const first = rawStreams.find((item) => item && (item.id ?? item.videoId));
+          if (first) resolvedStreamId = String(first.id ?? first.videoId);
+        }
+      } catch {
+        // H5 playback can provide an ID when mobile is unavailable.
+      }
+    }
 
     if (resolvedStreamId) {
       try {
         const url = `/wefeed-mobile-bff/subject-api/get-stream-captions?subjectId=${encodeURIComponent(subjectId)}&streamId=${encodeURIComponent(resolvedStreamId)}`;
-        const data = await this.apiRequest('GET', url).then((body) => body?.data || []);
-        const captions = Array.isArray(data) ? data : data.extCaptions || data.captions || [];
-        for (const caption of captions) {
-          if (caption && typeof caption === 'object') addSub(caption);
-        }
+        const captions = captionItems((await this.apiRequest('GET', url))?.data);
+        anyCaptionResponse = true;
+        captions.forEach(addSub);
       } catch {
-        // ignore
+        // Try the second native endpoint and then the web endpoint.
       }
     }
 
     try {
       const resourceId = resolvedStreamId || '0';
       const url = `/wefeed-mobile-bff/subject-api/get-ext-captions?subjectId=${encodeURIComponent(subjectId)}&resourceId=${encodeURIComponent(resourceId)}&episode=${episode}`;
-      const data = await this.apiRequest('GET', url).then((body) => body?.data || []);
-      const ext = Array.isArray(data) ? data : data.extCaptions || data.captions || [];
-      for (const caption of ext) {
-        if (caption && typeof caption === 'object') addSub(caption);
-      }
+      const captions = captionItems((await this.apiRequest('GET', url))?.data);
+      anyCaptionResponse = true;
+      captions.forEach(addSub);
     } catch {
-      // ignore
+      // The native API can be unavailable on an otherwise working H5 host.
     }
 
+    if (!subs.length && detailPath) {
+      try {
+        if (!resolvedStreamId) {
+          const streams = await this.getStreams(subjectId, season, episode, detailPath);
+          if (!streams.length) return subs; // a valid playback response with no resources
+          const first = streams.find((item) => item.id);
+          if (!first) throw new HttpError(502, 'MovieBox did not return a stream ID for captions');
+          resolvedStreamId = String(first.id);
+          resolvedFormat = ['MP4', 'DASH', 'HLS'].includes(String(first.format).toUpperCase())
+            ? String(first.format).toUpperCase() : 'MP4';
+        }
+        const captions = await this.web.captions(subjectId, resolvedStreamId, detailPath, resolvedFormat);
+        anyCaptionResponse = true;
+        captions.forEach(addSub);
+      } catch {
+        // Preserve an authoritative empty response from either native endpoint.
+      }
+    }
+
+    if (!anyCaptionResponse) {
+      throw new HttpError(502, detailPath
+        ? 'MovieBox captions are unavailable from this deployment.'
+        : 'MovieBox captions are unavailable. Retry with detail_path from search results.');
+    }
     return subs;
   }
 
@@ -700,12 +875,14 @@ export class MovieBoxEngine {
     // H5 mirrors rather than relying on one host, which may return 429/403.
     const raw = await this.web.suggest(query);
     return raw.filter((item) => item && typeof item === 'object').map((item) => {
-      const sub = item.subject || {};
-      return {
-        title: sub.title || item.word || item.title,
-        slug: sub.detailPath || item.detailPath,
-        subject_id: String(sub.subjectId || item.subjectId || ''),
+      const sub = item.subject && typeof item.subject === 'object' ? item.subject : {};
+      const suggestion = {
+        title: sub.title || item.word || item.title || null,
+        slug: sub.detailPath || item.detailPath || null,
+        subject_id: String(sub.subjectId ?? item.subjectId ?? ''),
       };
+      this.rememberDetailPath(suggestion.subject_id, suggestion.slug);
+      return suggestion;
     });
   }
 
@@ -727,15 +904,19 @@ export class MovieBoxEngine {
     return {
       page,
       per_page: perPage,
-      total: data?.data?.pager?.totalCount || raw.length,
-      items: raw.map((item) => ({
-        title: item.title,
-        subject_id: String(item.subjectId ?? ''),
-        detail_path: item.detailPath,
-        cover: item.cover && typeof item.cover === 'object' ? item.cover.url : null,
-        rating: item.imdbRatingValue,
-        year: item.releaseDate ? String(item.releaseDate).slice(0, 4) : null,
-      })),
+      total: data?.data?.pager?.totalCount ?? raw.length,
+      items: raw.filter((item) => item && typeof item === 'object').map((item) => {
+        const result = {
+          title: item.title ?? null,
+          subject_id: String(item.subjectId ?? ''),
+          detail_path: item.detailPath ?? null,
+          cover: item.cover && typeof item.cover === 'object' ? (item.cover.url ?? null) : null,
+          rating: item.imdbRatingValue ?? null,
+          year: item.releaseDate ? String(item.releaseDate).slice(0, 4) : null,
+        };
+        this.rememberDetailPath(result.subject_id, result.detail_path);
+        return result;
+      }),
     };
   }
 

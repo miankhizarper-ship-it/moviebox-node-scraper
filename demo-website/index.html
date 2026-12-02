@@ -52,6 +52,16 @@
               </select>
             </div>
           </div>
+          <form id="episodeForm" class="episode-controls" hidden>
+            <label for="seasonInput">Season
+              <input id="seasonInput" type="number" min="1" max="99" value="1" inputmode="numeric" required />
+            </label>
+            <label for="episodeInput">Episode
+              <input id="episodeInput" type="number" min="1" max="9999" value="1" inputmode="numeric" required />
+            </label>
+            <button class="stream-btn primary" type="submit">Load episode</button>
+            <span id="episodeStatus" role="status" aria-live="polite"></span>
+          </form>
         </section>
 
         <section class="results-panel">

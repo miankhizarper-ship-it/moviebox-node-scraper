@@ -92,13 +92,31 @@ export async function readTextWithLimits(response, {
   }
 }
 
+/**
+ * Python preserves arbitrary-size integer IDs. JavaScript numbers do not, so
+ * retain unsafe integer literals as decimal strings before they can be used
+ * as subject, stream, or caption IDs. Node 22 and workerd expose the original
+ * JSON token via the ES2024 reviver context.
+ */
+export function parseUpstreamJson(text) {
+  return JSON.parse(text, (_key, value, context) => {
+    if (typeof value === 'number' && Number.isInteger(value) && !Number.isSafeInteger(value)) {
+      if (!context || typeof context.source !== 'string') {
+        throw new Error('This runtime cannot safely parse a large JSON integer');
+      }
+      if (/^-?\d+$/.test(context.source)) return context.source;
+    }
+    return value;
+  });
+}
+
 export async function readJsonResponse(response, { timeoutMs = TIMEOUTS.api, allowInvalid = false } = {}) {
   const text = await readTextWithLimits(response, { timeoutMs });
   try {
-    return JSON.parse(text);
+    return parseUpstreamJson(text);
   } catch {
     if (allowInvalid) return {};
-    throw new HttpError(502, 'Malformed JSON from upstream');
+    throw new HttpError(502, 'Malformed or unsupported JSON from upstream');
   }
 }
 

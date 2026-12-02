@@ -81,11 +81,12 @@ async function detail({ request, url, env, ctx, params }) {
   });
 }
 
-async function episodes({ request, env, ctx, params }) {
+async function episodes({ request, url, env, ctx, params }) {
   const subjectId = assertSubjectId(params[0]);
+  const detailPath = assertDetailPath(url.searchParams.get('detail_path'));
 
   return edgeCached(request, env, ctx, CACHE_TTL.episodes, async () => {
-    const seasons = await engine.getEpisodes(subjectId);
+    const seasons = await engine.getEpisodes(subjectId, detailPath);
     return jsonResponse({ subject_id: subjectId, seasons }, { env });
   });
 }
@@ -101,7 +102,7 @@ async function streams({ url, env, params }) {
   const withProxy = await Promise.all(
     resolved.map(async (stream) => ({
       ...stream,
-      proxy_url: await buildProxyUrl(env, '/api/proxy/stream', stream.url),
+      proxy_url: await buildProxyUrl(env, '/api/proxy/stream', stream.url, stream.headers || {}),
     })),
   );
   return jsonResponse(
@@ -118,8 +119,11 @@ async function captions({ url, env, params }) {
   if (streamIdParam && !/^[A-Za-z0-9_-]{1,64}$/.test(streamIdParam)) {
     throw new HttpError(400, 'Invalid stream_id');
   }
+  const detailPath = assertDetailPath(url.searchParams.get('detail_path'));
+  const format = (url.searchParams.get('format') || 'MP4').toUpperCase();
+  if (!['MP4', 'DASH', 'HLS'].includes(format)) throw new HttpError(400, 'Invalid stream format');
 
-  const resolved = await engine.getSubtitles(subjectId, streamIdParam, season, episode);
+  const resolved = await engine.getSubtitles(subjectId, streamIdParam, season, episode, detailPath, format);
   const withProxy = await Promise.all(
     resolved.map(async (caption) => ({
       ...caption,
